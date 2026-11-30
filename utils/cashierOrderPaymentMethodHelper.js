@@ -119,7 +119,8 @@ function resolveOrderPaymentMethod({
   paymentMethods = [],
   bankAccounts = [],
   context = 'dp',
-  allowKeywordFallback = false
+  allowKeywordFallback = false,
+  preferDirectBank = false
 }) {
   const allPms = Array.isArray(paymentMethods) ? paymentMethods : [];
   const selectablePms = getSelectablePaymentMethods(allPms);
@@ -159,12 +160,25 @@ function resolveOrderPaymentMethod({
     return packPm(pmById.get(parsedPmId));
   }
 
-  // 2. Exact name match against active Payment Methods
+  const isDpMethod = (pm) => {
+    if (!pm) return false;
+    if (pm.is_dp_settlement !== undefined && pm.is_dp_settlement !== null) {
+      return Boolean(Number(pm.is_dp_settlement));
+    }
+    const n = normalizeLabel(pm.name);
+    return /\bdp\b/.test(n) || n.includes('deposit');
+  };
+
+  // 2. Exact name match against active Payment Methods (skip DP-only methods when preferDirectBank is enabled for dp_deposit sync)
   if (lower) {
     const exactSelectable = selectableByName.get(lower);
-    if (exactSelectable) return packPm(exactSelectable);
+    if (exactSelectable && !(preferDirectBank && allowKeywordFallback && isDpMethod(exactSelectable))) {
+      return packPm(exactSelectable);
+    }
     const exactAny = allByName.get(lower);
-    if (exactAny) return packPm(exactAny);
+    if (exactAny && !(preferDirectBank && allowKeywordFallback && isDpMethod(exactAny))) {
+      return packPm(exactAny);
+    }
   }
 
   // 3. Smart keyword auto-mapping (used by Pesan-BosGiL sync & Excel import)
@@ -189,10 +203,7 @@ function resolveOrderPaymentMethod({
       const n = normalizeLabel(pm.name);
       return tokens.every((tok) => n.includes(tok));
     };
-    const isDpPm = (pm) => {
-      const n = normalizeLabel(pm.name);
-      return /\bdp\b/.test(n) || n.includes('deposit');
-    };
+    const isDpPm = (pm) => isDpMethod(pm);
 
     let matchedPm = null;
 
@@ -219,13 +230,21 @@ function resolveOrderPaymentMethod({
           (pm) => hasName(pm, 'transfer', 'bca') && !isDpPm(pm)
         ]);
       } else if (/\bdp\b/.test(lower) || lower.includes('deposit')) {
-        matchedPm = pickFirst([
-          (pm) => isDpPm(pm) && hasName(pm, 'bca'),
-          (pm) => hasName(pm, 'transfer', 'bca', 'cv'),
-          (pm) => hasName(pm, 'transfer', 'bca'),
-          (pm) => hasName(pm, 'bca') && isNonEdcTransferCandidate(pm),
-          (pm) => hasName(pm, 'bca')
-        ]);
+        matchedPm = preferDirectBank
+          ? pickFirst([
+              (pm) => hasName(pm, 'transfer', 'bca', 'cv') && !isDpPm(pm),
+              (pm) => hasName(pm, 'transfer', 'bca') && !isDpPm(pm),
+              (pm) => hasName(pm, 'bca') && !isDpPm(pm) && isNonEdcTransferCandidate(pm),
+              (pm) => isDpPm(pm) && hasName(pm, 'bca'),
+              (pm) => hasName(pm, 'bca')
+            ])
+          : pickFirst([
+              (pm) => isDpPm(pm) && hasName(pm, 'bca'),
+              (pm) => hasName(pm, 'transfer', 'bca', 'cv'),
+              (pm) => hasName(pm, 'transfer', 'bca'),
+              (pm) => hasName(pm, 'bca') && isNonEdcTransferCandidate(pm),
+              (pm) => hasName(pm, 'bca')
+            ]);
       } else if (lower.includes('cv')) {
         matchedPm = pickFirst([
           (pm) => hasName(pm, 'transfer', 'bca', 'cv') && !isDpPm(pm),
@@ -233,7 +252,7 @@ function resolveOrderPaymentMethod({
           (pm) => hasName(pm, 'transfer', 'bca') && !isDpPm(pm),
           (pm) => hasName(pm, 'bca') && isNonEdcTransferCandidate(pm)
         ]);
-      } else if (context === 'dp') {
+      } else if (context === 'dp' && !preferDirectBank) {
         // Recommended rule: DP / Deposit -> DP BCA Admin first, then Transfer BCA CV -> Transfer BCA
         matchedPm = pickFirst([
           (pm) => isDpPm(pm) && hasName(pm, 'bca'),
@@ -243,7 +262,7 @@ function resolveOrderPaymentMethod({
           (pm) => hasName(pm, 'bca')
         ]);
       } else {
-        // Settlement / general -> Transfer BCA CV -> Transfer BCA (non-DP) -> BCA non-EDC -> DP BCA
+        // Settlement / general / direct bank -> Transfer BCA CV -> Transfer BCA (non-DP) -> BCA non-EDC -> DP BCA
         matchedPm = pickFirst([
           (pm) => hasName(pm, 'transfer', 'bca', 'cv') && !isDpPm(pm),
           (pm) => hasName(pm, 'transfer', 'bca') && !isDpPm(pm),
@@ -254,13 +273,20 @@ function resolveOrderPaymentMethod({
       }
     } else if (lower.includes('mandiri')) {
       if (/\bdp\b/.test(lower) || lower.includes('deposit')) {
-        matchedPm = pickFirst([
-          (pm) => isDpPm(pm) && hasName(pm, 'mandiri'),
-          (pm) => hasName(pm, 'transfer', 'mandiri'),
-          (pm) => hasName(pm, 'mandiri') && isNonEdcTransferCandidate(pm),
-          (pm) => hasName(pm, 'mandiri')
-        ]);
-      } else if (context === 'dp') {
+        matchedPm = preferDirectBank
+          ? pickFirst([
+              (pm) => hasName(pm, 'transfer', 'mandiri') && !isDpPm(pm),
+              (pm) => hasName(pm, 'mandiri') && !isDpPm(pm) && isNonEdcTransferCandidate(pm),
+              (pm) => isDpPm(pm) && hasName(pm, 'mandiri'),
+              (pm) => hasName(pm, 'mandiri')
+            ])
+          : pickFirst([
+              (pm) => isDpPm(pm) && hasName(pm, 'mandiri'),
+              (pm) => hasName(pm, 'transfer', 'mandiri'),
+              (pm) => hasName(pm, 'mandiri') && isNonEdcTransferCandidate(pm),
+              (pm) => hasName(pm, 'mandiri')
+            ]);
+      } else if (context === 'dp' && !preferDirectBank) {
         // Recommended rule: DP / Deposit -> DP Mandiri Admin first, then Transfer Mandiri
         matchedPm = pickFirst([
           (pm) => isDpPm(pm) && hasName(pm, 'mandiri'),
@@ -269,7 +295,7 @@ function resolveOrderPaymentMethod({
           (pm) => hasName(pm, 'mandiri')
         ]);
       } else {
-        // Settlement / general -> Transfer Mandiri (non-DP) -> Mandiri non-EDC -> DP Mandiri
+        // Settlement / general / direct bank -> Transfer Mandiri (non-DP) -> Mandiri non-EDC -> DP Mandiri
         matchedPm = pickFirst([
           (pm) => hasName(pm, 'transfer', 'mandiri') && !isDpPm(pm),
           (pm) => hasName(pm, 'mandiri') && !isDpPm(pm) && isNonEdcTransferCandidate(pm),

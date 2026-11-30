@@ -41,15 +41,16 @@ class PaymentMethod {
     }
 
     static async create(data) {
-        const { name, branch_id, category_id, parent_id, is_taxable, is_active, default_bank_account_id, sort_order } = data;
+        const { name, branch_id, category_id, parent_id, is_taxable, is_dp_settlement, is_active, default_bank_account_id, sort_order } = data;
         let nextOrder = sort_order !== undefined && sort_order !== null ? parseInt(sort_order, 10) : null;
         if (nextOrder === null || Number.isNaN(nextOrder)) {
             const maxRows = await query('SELECT COALESCE(MAX(sort_order), 0) as max_order FROM payment_methods');
             nextOrder = parseInt(maxRows[0]?.max_order || 0, 10) + 1;
         }
+        const resolvedDpSettlement = is_dp_settlement !== undefined ? (is_dp_settlement ? 1 : 0) : 0;
         const result = await query(
-            'INSERT INTO payment_methods (name, branch_id, category_id, parent_id, is_taxable, is_active, default_bank_account_id, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [name, branch_id, category_id || null, parent_id || null, is_taxable !== undefined ? is_taxable : 1, is_active !== undefined ? is_active : 1, default_bank_account_id || null, nextOrder]
+            'INSERT INTO payment_methods (name, branch_id, category_id, parent_id, is_taxable, is_dp_settlement, is_active, default_bank_account_id, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [name, branch_id, category_id || null, parent_id || null, is_taxable !== undefined ? is_taxable : 1, resolvedDpSettlement, is_active !== undefined ? is_active : 1, default_bank_account_id || null, nextOrder]
         );
         return await this.findById(result.insertId);
     }
@@ -71,19 +72,20 @@ class PaymentMethod {
         const existing = await this.findById(id);
         if (!existing) return null;
 
-        const { name, category_id, parent_id, is_taxable, is_active, default_bank_account_id } = data;
+        const { name, category_id, parent_id, is_taxable, is_dp_settlement, is_active, default_bank_account_id } = data;
         const resolvedName = name !== undefined ? name : existing.name;
         const resolvedCategoryId = category_id !== undefined ? (category_id || null) : existing.category_id;
         const resolvedParentId = parent_id !== undefined ? (parent_id || null) : existing.parent_id;
         const resolvedIsTaxable = is_taxable !== undefined ? (is_taxable ? 1 : 0) : existing.is_taxable;
+        const resolvedIsDpSettlement = is_dp_settlement !== undefined ? (is_dp_settlement ? 1 : 0) : (existing.is_dp_settlement ? 1 : 0);
         const resolvedIsActive = is_active !== undefined ? (Number(is_active) ? 1 : 0) : existing.is_active;
         const resolvedBankId = default_bank_account_id !== undefined
             ? (default_bank_account_id || null)
             : existing.default_bank_account_id;
 
         await query(
-            'UPDATE payment_methods SET name = ?, category_id = ?, parent_id = ?, is_taxable = ?, is_active = ?, default_bank_account_id = ? WHERE id = ?',
-            [resolvedName, resolvedCategoryId, resolvedParentId, resolvedIsTaxable, resolvedIsActive, resolvedBankId, id]
+            'UPDATE payment_methods SET name = ?, category_id = ?, parent_id = ?, is_taxable = ?, is_dp_settlement = ?, is_active = ?, default_bank_account_id = ? WHERE id = ?',
+            [resolvedName, resolvedCategoryId, resolvedParentId, resolvedIsTaxable, resolvedIsDpSettlement, resolvedIsActive, resolvedBankId, id]
         );
         return await this.findById(id);
     }

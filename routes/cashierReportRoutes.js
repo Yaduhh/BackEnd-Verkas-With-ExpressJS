@@ -15,6 +15,9 @@ router.use(optionalBranchContext);
 
 router.get('/daily', cashierReportController.getDaily);
 router.put('/daily', cashierReportController.saveDaily);
+router.put('/lock', cashierReportController.toggleDateLock);
+router.get('/export-excel', cashierReportController.exportExcel);
+router.get('/export-image', cashierReportController.exportImage);
 router.post('/pull-pesan-bosgil', cashierReportController.pullPesanBosgilOrders);
 router.get('/monthly', cashierReportController.listMonthly);
 router.get('/deposits', cashierReportController.getDepositBalance);

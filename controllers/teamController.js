@@ -284,12 +284,13 @@ const addMember = async (req, res, next) => {
       
       // Create user (admin or co-owner) - track root owner who owns the team ecosystem
       const rootOwnerId = await User.resolveEcosystemOwnerId(req.userId);
-      const { can_create = true, can_edit = true, can_delete = true } = req.body;
+      const { can_create = true, can_edit = true, can_delete = true, admin_division = 'general' } = req.body;
       const newUser = await User.create({
         email,
         password,
         name: name || null,
         role: userRole,
+        adminDivision: userRole === 'admin' ? admin_division : 'general',
         createdBy: rootOwnerId,
         canCreate: can_create,
         canEdit: can_edit,

@@ -582,6 +582,38 @@ const externalApiController = {
         }
       }
 
+      // 7b. Get Active Payment Methods for accessible branches (or global)
+      let paymentMethods = [];
+      if (branchIds.length > 0) {
+        try {
+          const pmPlaceholders = branchIds.map(() => '?').join(',');
+          const pmRows = await query(
+            `SELECT pm.id, pm.name, pm.branch_id, pm.parent_id, pm.default_bank_account_id, pm.sort_order,
+                    ba.name AS default_bank_account_name,
+                    b.name AS branch_name
+             FROM payment_methods pm
+             LEFT JOIN bank_accounts ba ON pm.default_bank_account_id = ba.id
+             LEFT JOIN branches b ON pm.branch_id = b.id
+             WHERE pm.is_active = 1
+               AND (pm.branch_id IN (${pmPlaceholders}) OR pm.branch_id IS NULL)
+             ORDER BY pm.sort_order ASC, pm.name ASC, pm.id ASC`,
+            branchIds
+          );
+          paymentMethods = pmRows.map(pm => ({
+            id: pm.id,
+            name: pm.name,
+            branch_id: pm.branch_id || null,
+            branch_name: pm.branch_name || null,
+            parent_id: pm.parent_id || null,
+            default_bank_account_id: pm.default_bank_account_id || null,
+            default_bank_account_name: pm.default_bank_account_name || null,
+            sort_order: pm.sort_order || 0
+          }));
+        } catch (pmErr) {
+          console.warn('[ExternalAPI getMeta payment_methods]:', pmErr.message);
+        }
+      }
+
       // 8. Get Active VerKas Users belonging ONLY to this API Key's VerKas account/team
       const verkasUsers = await getScopedVerkasUsers(ownerId);
 
@@ -609,6 +641,7 @@ const externalApiController = {
           categories,
           products,
           bank_accounts: bankAccounts,
+          payment_methods: paymentMethods,
           petty_cashes: pettyCashes,
           locked_periods: lockedPeriods
         }
@@ -2017,7 +2050,11 @@ const externalApiController = {
       for (const batch of reportBatches) {
         const dateStr = batch?.report_date ? String(batch.report_date).trim().slice(0, 10) : '';
         if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-          if (reportBatches.length === 1 && (!Array.isArray(batch?.orders) || batch.orders.length === 0) && globalDeleted > 0) {
+          if (
+            reportBatches.length === 1 &&
+            (!Array.isArray(batch?.orders) || batch.orders.length === 0) &&
+            (globalDeleted > 0 || (Array.isArray(delete_external_refs_all) && delete_external_refs_all.length > 0))
+          ) {
             continue;
           }
           return res.status(400).json({

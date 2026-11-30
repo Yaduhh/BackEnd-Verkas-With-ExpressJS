@@ -25,11 +25,11 @@ const paymentMethodController = {
             if (!canManagePaymentMethods(req.user)) {
                 return res.status(403).json({ success: false, message: 'Tidak memiliki izin menambah metode pembayaran' });
             }
-            const { name, branch_id, category_id, parent_id, is_taxable, default_bank_account_id } = req.body;
+            const { name, branch_id, category_id, parent_id, is_taxable, is_dp_settlement, default_bank_account_id } = req.body;
             if (!name) {
                 return res.status(400).json({ success: false, message: 'Name is required' });
             }
-            const method = await PaymentMethod.create({ name, branch_id, category_id, parent_id, is_taxable, default_bank_account_id });
+            const method = await PaymentMethod.create({ name, branch_id, category_id, parent_id, is_taxable, is_dp_settlement, default_bank_account_id });
             res.status(201).json({ success: true, data: method });
         } catch (error) {
             console.error('Error creating payment method:', error);
@@ -43,8 +43,8 @@ const paymentMethodController = {
                 return res.status(403).json({ success: false, message: 'Tidak memiliki izin mengubah metode pembayaran' });
             }
             const { id } = req.params;
-            const { name, category_id, parent_id, is_taxable, is_active, default_bank_account_id } = req.body;
-            const method = await PaymentMethod.update(id, { name, category_id, parent_id, is_taxable, is_active, default_bank_account_id });
+            const { name, category_id, parent_id, is_taxable, is_dp_settlement, is_active, default_bank_account_id } = req.body;
+            const method = await PaymentMethod.update(id, { name, category_id, parent_id, is_taxable, is_dp_settlement, is_active, default_bank_account_id });
             if (!method) {
                 return res.status(404).json({ success: false, message: 'Metode pembayaran tidak ditemukan' });
             }

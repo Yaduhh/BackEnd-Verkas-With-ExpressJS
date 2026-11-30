@@ -2401,8 +2401,25 @@ class Transaction {
           ]
         );
 
+        const extraFolderPb1Promise =
+          (isUmum === undefined && !excludeFolders) || onlyFolders
+            ? query(
+                `SELECT COALESCE(SUM(COALESCE(t.pb1, 0)), 0) as extra_pb1
+                 FROM transactions t
+                 WHERE t.branch_id = ?
+                   AND t.type = 'income'
+                   AND t.is_umum = false
+                   AND t.status_deleted = false
+                   AND (t.is_draft = false OR t.is_draft IS NULL)
+                   AND t.transaction_date >= ?
+                   AND t.transaction_date <= ?`,
+                [branchId, startDtWithTime, endDtWithTime]
+              ).then((rows) => Number(rows[0]?.extra_pb1 || 0))
+            : Promise.resolve(0);
+
         const [
           totalPb1Paid,
+          extraFolderPb1,
           expenseCatsRows,
           debtRepaymentResult,
           incomeBreakdownResult,
@@ -2411,6 +2428,7 @@ class Transaction {
           mitraPiutangRes
         ] = await Promise.all([
           pb1PaidPromise,
+          extraFolderPb1Promise,
           expenseCatsPromise,
           debtRepaymentPromise,
           incomeBreakdownPromise,
@@ -2459,7 +2477,7 @@ class Transaction {
         const totalPemasukan = omzetNetSum + lainNetSum + pelunasanPiutangBulanLalu;
         const totalPengeluaran = folderPengeluaran;
         const saldo = totalPemasukan - totalPengeluaran - totalPiutangMitra;
-        const totalPb1 = omzetTaxSum + lainTaxSum;
+        const totalPb1 = omzetTaxSum + lainTaxSum + extraFolderPb1;
 
         return {
           pemasukan: totalPemasukan,

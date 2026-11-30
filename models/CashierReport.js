@@ -33,6 +33,40 @@ async function ensurePiutangDetailIdColumn() {
   return ensurePiutangDetailColPromise;
 }
 
+let ensureReportLockColsPromise = null;
+async function ensureReportLockColumns() {
+  if (!ensureReportLockColsPromise) {
+    ensureReportLockColsPromise = (async () => {
+      try {
+        const cols = await query(
+          `SELECT COLUMN_NAME
+           FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE()
+             AND TABLE_NAME = 'cashier_daily_reports'
+             AND COLUMN_NAME = 'is_locked'`
+        );
+        if (!cols || cols.length === 0) {
+          await query(`
+            ALTER TABLE cashier_daily_reports
+            ADD COLUMN is_locked TINYINT(1) NOT NULL DEFAULT 0 AFTER status,
+            ADD COLUMN locked_by INT NULL DEFAULT NULL AFTER is_locked,
+            ADD COLUMN locked_at DATETIME NULL DEFAULT NULL AFTER locked_by,
+            ADD INDEX idx_cdr_branch_date_locked (branch_id, report_date, is_locked)
+          `);
+        }
+      } catch (err) {
+        ensureReportLockColsPromise = null;
+        throw err;
+      }
+    })();
+  }
+  return ensureReportLockColsPromise;
+}
+
+const VALID_SOLD_INPUT_TYPES = ['number', 'text', 'formula_penjualan_fisik', 'formula_selisih'];
+const normalizeSoldInputType = (val) =>
+  VALID_SOLD_INPUT_TYPES.includes(val) ? val : 'number';
+
 const toNum = (val) => {
   if (val === null || val === undefined || val === '') return 0;
   const n = Number(val);
@@ -59,6 +93,20 @@ const sanitizeDateOnly = (val) => {
   const s = String(val).trim();
   const m = s.match(/^(\d{4}-\d{2}-\d{2})/);
   return m ? m[1] : null;
+};
+
+const parseJsonArraySafe = (val) => {
+  if (!val) return [];
+  if (Array.isArray(val)) return val;
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
 };
 
 const getJakartaTodayDateOnly = () =>
@@ -782,7 +830,7 @@ class CashierReport {
       name: r.name,
       unit1_label: r.unit1_label || 'Ekor',
       unit2_label: r.unit2_label ?? null,
-      input_type: r.input_type === 'text' ? 'text' : 'number',
+      input_type: normalizeSoldInputType(r.input_type),
       legacy_key: r.legacy_key || null,
       sort_order: Number(r.sort_order || 0),
       is_active: Boolean(r.is_active)
@@ -801,7 +849,7 @@ class CashierReport {
       err.statusCode = 400;
       throw err;
     }
-    const nextInputType = input_type === 'text' ? 'text' : 'number';
+    const nextInputType = normalizeSoldInputType(input_type);
     const u1 = String(unit1_label || '').trim() || 'Ekor';
     const u2Raw = unit2_label !== undefined && unit2_label !== null ? String(unit2_label).trim() : '';
     const u2 = u2Raw ? u2Raw : null;
@@ -827,7 +875,7 @@ class CashierReport {
       ...created,
       id: Number(created.id),
       branch_id: Number(created.branch_id),
-      input_type: created.input_type === 'text' ? 'text' : 'number',
+      input_type: normalizeSoldInputType(created.input_type),
       sort_order: Number(created.sort_order || 0),
       is_active: Boolean(created.is_active)
     };
@@ -858,8 +906,8 @@ class CashierReport {
         : existing.unit2_label;
     const nextInputType =
       input_type !== undefined
-        ? (input_type === 'text' ? 'text' : 'number')
-        : (existing.input_type === 'text' ? 'text' : 'number');
+        ? normalizeSoldInputType(input_type)
+        : normalizeSoldInputType(existing.input_type);
     const nextActive = is_active !== undefined ? (is_active ? 1 : 0) : existing.is_active;
 
     await query(
@@ -877,7 +925,7 @@ class CashierReport {
       ...updated,
       id: Number(updated.id),
       branch_id: Number(updated.branch_id),
-      input_type: updated.input_type === 'text' ? 'text' : 'number',
+      input_type: normalizeSoldInputType(updated.input_type),
       sort_order: Number(updated.sort_order || 0),
       is_active: Boolean(updated.is_active)
     };
@@ -939,10 +987,12 @@ class CashierReport {
 
     const reports = await exec(
       `SELECT cdr.*, COALESCE(u.name, u.email) as submitted_by_name, u.role as submitted_by_role,
+              COALESCE(ul.name, ul.email) as locked_by_name,
               t.amount as synced_transaction_amount, t.status_deleted as synced_transaction_deleted,
               t.lampiran as synced_transaction_lampiran
        FROM cashier_daily_reports cdr
        LEFT JOIN users u ON cdr.submitted_by = u.id
+       LEFT JOIN users ul ON cdr.locked_by = ul.id
        LEFT JOIN transactions t ON cdr.omzet_transaction_id = t.id
        WHERE cdr.id = ?
        LIMIT 1`,
@@ -955,6 +1005,10 @@ class CashierReport {
     const syncedTxLampiran = parseLampiranArray(r.synced_transaction_lampiran);
     const numericHeader = {
       ...r,
+      is_locked: Boolean(r.is_locked),
+      locked_by: r.locked_by ? Number(r.locked_by) : null,
+      locked_by_name: r.locked_by_name || null,
+      locked_at: r.locked_at || null,
       total_customer: parseInt(r.total_customer || 0, 10),
       apc: toNum(r.apc),
       omzet_gross: toNum(r.omzet_gross),
@@ -1116,7 +1170,7 @@ class CashierReport {
     };
 
     const notes = await exec(
-      `SELECT * FROM cashier_report_notes WHERE report_id = ? ORDER BY created_at DESC, id DESC`,
+      `SELECT * FROM cashier_report_notes WHERE report_id = ? ORDER BY created_at ASC, id ASC`,
       [reportId]
     );
 
@@ -1172,7 +1226,7 @@ class CashierReport {
       item_name: s.resolved_name || s.item_name || '',
       unit1_label: s.resolved_unit1 || s.unit1_label || 'Ekor',
       unit2_label: s.resolved_unit2 ?? s.unit2_label ?? null,
-      input_type: s.resolved_input_type === 'text' ? 'text' : 'number',
+      input_type: normalizeSoldInputType(s.resolved_input_type),
       legacy_key: s.legacy_key || null,
       qty1: toNum(s.qty1),
       qty2: toNum(s.qty2),
@@ -1267,6 +1321,7 @@ class CashierReport {
       }),
       notes: notes.map((n) => ({
         ...n,
+        attachments: parseJsonArraySafe(n.attachments),
         is_resolved: Boolean(n.is_resolved)
       })),
       logs: logs.map((l) => ({
@@ -1406,6 +1461,10 @@ class CashierReport {
         submitted_by_name: txRows[0].user_name || null,
         submitted_by_role: null,
         status: 'submitted',
+        is_locked: false,
+        locked_by: null,
+        locked_by_name: null,
+        locked_at: null,
         is_legacy_transaction: true,
         tx_count: txRows.length,
         total_customer: totalCustomer,
@@ -1458,6 +1517,7 @@ class CashierReport {
   }
 
   static async getDailyReport(branchId, reportDate) {
+    await ensureReportLockColumns();
     const dateStr = sanitizeDateOnly(reportDate) || new Date().toISOString().split('T')[0];
     const [yearStr, monthStr] = dateStr.split('-');
     const year = parseInt(yearStr, 10);
@@ -1593,7 +1653,8 @@ class CashierReport {
       live_metrics: liveMetrics,
       payment_methods: paymentMethods.map((pm) => ({
         ...pm,
-        is_taxable: Boolean(pm.is_taxable)
+        is_taxable: Boolean(pm.is_taxable),
+        is_dp_settlement: Boolean(pm.is_dp_settlement)
       })),
       bank_accounts: bankAccounts,
       sales_channels: salesChannels,
@@ -1603,21 +1664,25 @@ class CashierReport {
   }
 
   static async listByMonth({ branchId, month, year }) {
+    await ensureReportLockColumns();
     const start = `${year}-${String(month).padStart(2, '0')}-01`;
     const endDay = new Date(year, month, 0).getDate();
     const end = `${year}-${String(month).padStart(2, '0')}-${String(endDay).padStart(2, '0')}`;
 
     const rows = await query(
       `SELECT cdr.id, cdr.branch_id, cdr.report_date, cdr.created_by_names, cdr.status,
+              cdr.is_locked, cdr.locked_by, cdr.locked_at,
               cdr.total_customer, cdr.apc, cdr.omzet_gross, cdr.pb1_amount, cdr.omzet_net,
               cdr.cash_omzet, cdr.endorse_entertaint_total, cdr.admin_pesanan_total,
               cdr.omzet_transaction_id, cdr.last_synced_at, cdr.updated_at,
               COALESCE(u.name, u.email) as submitted_by_name,
+              COALESCE(ul.name, ul.email) as locked_by_name,
               (SELECT COUNT(*) FROM cashier_report_notes crn WHERE crn.report_id = cdr.id) as notes_count,
               (SELECT COUNT(*) FROM cashier_report_notes crn WHERE crn.report_id = cdr.id AND crn.is_resolved = 0) as unresolved_notes_count,
               (SELECT COUNT(*) FROM cashier_report_notes crn WHERE crn.report_id = cdr.id AND crn.note_type = 'revisi' AND crn.is_resolved = 0) as unresolved_revisi_count
        FROM cashier_daily_reports cdr
        LEFT JOIN users u ON cdr.submitted_by = u.id
+       LEFT JOIN users ul ON cdr.locked_by = ul.id
        WHERE cdr.branch_id = ? AND cdr.report_date BETWEEN ? AND ?
        ORDER BY cdr.report_date DESC`,
       [branchId, start, end]
@@ -1625,6 +1690,10 @@ class CashierReport {
 
     const reportList = rows.map((r) => ({
       ...r,
+      is_locked: Boolean(r.is_locked),
+      locked_by: r.locked_by ? Number(r.locked_by) : null,
+      locked_by_name: r.locked_by_name || null,
+      locked_at: r.locked_at || null,
       total_customer: parseInt(r.total_customer || 0, 10),
       apc: toNum(r.apc),
       omzet_gross: toNum(r.omzet_gross),
@@ -1718,6 +1787,10 @@ class CashierReport {
         report_date: dateKey,
         created_by_names: lr.created_by_names || null,
         status: 'submitted',
+        is_locked: false,
+        locked_by: null,
+        locked_by_name: null,
+        locked_at: null,
         total_customer: tc,
         apc,
         omzet_gross: gross,
@@ -1748,16 +1821,22 @@ class CashierReport {
       throw new Error('Tanggal laporan tidak valid');
     }
 
+    await ensureReportLockColumns();
     await ensureOrderPaymentMethodColumns();
     await ensurePiutangDetailIdColumn();
 
     const resultId = await dbTransaction(async (conn) => {
       const [existingRows] = await conn.execute(
-        `SELECT id, omzet_transaction_id, status FROM cashier_daily_reports WHERE branch_id = ? AND report_date = ? LIMIT 1`,
+        `SELECT id, omzet_transaction_id, status, is_locked FROM cashier_daily_reports WHERE branch_id = ? AND report_date = ? LIMIT 1`,
         [branchId, dateStr]
       );
 
       const isUpdate = existingRows.length > 0;
+      if (isUpdate && Boolean(existingRows[0].is_locked) && String(user?.role || '').toLowerCase() === 'kasir') {
+        const err = new Error('Laporan tanggal ini telah dikunci dan tidak dapat diubah oleh kasir.');
+        err.statusCode = 403;
+        throw err;
+      }
       const existingId = isUpdate ? existingRows[0].id : null;
       const existingOmzetTxId = isUpdate ? existingRows[0].omzet_transaction_id : null;
       const prevSnapshot = isUpdate ? await this.getReportSnapshotById(existingId, conn) : null;
@@ -2075,8 +2154,8 @@ class CashierReport {
                 ? String(s.unit2_label).trim()
                 : null);
           const inputType = m
-            ? (m.input_type === 'text' ? 'text' : 'number')
-            : (s?.input_type === 'text' ? 'text' : 'number');
+            ? normalizeSoldInputType(m.input_type)
+            : normalizeSoldInputType(s?.input_type);
           const textVal =
             inputType === 'text' && s?.text_value !== undefined && s?.text_value !== null
               ? (String(s.text_value).trim() || null)
@@ -2098,6 +2177,35 @@ class CashierReport {
             text_value_2: textVal2,
             sort_order: m ? m.sort_order : idx + 1
           };
+        });
+
+        // Recompute formula rows (Penjualan Fisik & Selisih) consistently on save
+        const findSoldQty = (names, field) => {
+          const match = soldItems.find((it) =>
+            names.includes(String(it.item_name || '').trim().toLowerCase())
+          );
+          return match ? toNum(match[field]) : 0;
+        };
+        const stokAwal1 = findSoldQty(['stok awal'], 'qty1');
+        const stokAwal2 = findSoldQty(['stok awal'], 'qty2');
+        const beli1 = findSoldQty(['pembelian'], 'qty1');
+        const beli2 = findSoldQty(['pembelian'], 'qty2');
+        const akhir1 = findSoldQty(['stok akhir fisik', 'stok akhir'], 'qty1');
+        const akhir2 = findSoldQty(['stok akhir fisik', 'stok akhir'], 'qty2');
+        const kasir1 = findSoldQty(['data penjualan kasir', 'penjualan kasir'], 'qty1');
+        const kasir2 = findSoldQty(['data penjualan kasir', 'penjualan kasir'], 'qty2');
+        const fisik1 = round2(stokAwal1 + beli1 - akhir1);
+        const fisik2 = round2(stokAwal2 + beli2 - akhir2);
+        const selisih1 = round2(kasir1 - fisik1);
+        const selisih2 = round2(kasir2 - fisik2);
+        soldItems = soldItems.map((it) => {
+          if (it.input_type === 'formula_penjualan_fisik') {
+            return { ...it, qty1: fisik1, qty2: it.unit2_label ? fisik2 : 0 };
+          }
+          if (it.input_type === 'formula_selisih') {
+            return { ...it, qty1: selisih1, qty2: it.unit2_label ? selisih2 : 0 };
+          }
+          return it;
         });
       } else {
         const legacyFieldMap = [
@@ -2416,7 +2524,10 @@ class CashierReport {
 
               const pm = await this.resolvePaymentMethodId(conn, branchId, item);
               if (!pm) continue;
-              const bankId = item.bank_account_id || pm.default_bank_account_id || null;
+              // Opsi 1: Payment methods flagged `is_dp_settlement = 1` are recognized as sales omzet on pickup day,
+              // while actual cash/bank balance is already credited from dp_deposit on transfer date.
+              const isDpChannel = Boolean(pm.is_dp_settlement);
+              const bankId = isDpChannel ? null : (item.bank_account_id || pm.default_bank_account_id || null);
               // Ensure BankAccount balance helper COALESCE(tid.amount_cashier, tid.amount_app, 0) receives positive nominal
               const persistedCashier = item.amount_cashier > 0 ? item.amount_cashier : item.amount_app;
               // Avoid storing 0.00 across all rows when PB1 is set at summary level (pb1Amount > 0), so t.pb1 isn't shadowed
@@ -2520,6 +2631,98 @@ class CashierReport {
     });
 
     return this.getReportSnapshotById(resultId);
+  }
+
+  static async isDateLocked(branchId, reportDate) {
+    await ensureReportLockColumns();
+    const dateStr = sanitizeDateOnly(reportDate);
+    if (!dateStr) return { is_locked: false, locked_by_name: null, locked_at: null };
+    const rows = await query(
+      `SELECT cdr.is_locked, cdr.locked_at, COALESCE(ul.name, ul.email) as locked_by_name
+       FROM cashier_daily_reports cdr
+       LEFT JOIN users ul ON cdr.locked_by = ul.id
+       WHERE cdr.branch_id = ? AND cdr.report_date = ?
+       LIMIT 1`,
+      [branchId, dateStr]
+    );
+    const row = rows && rows[0];
+    return {
+      is_locked: Boolean(row?.is_locked),
+      locked_by_name: row?.locked_by_name || null,
+      locked_at: row?.locked_at || null
+    };
+  }
+
+  static async toggleDateLock({ branchId, reportDate, isLocked, user }) {
+    await ensureReportLockColumns();
+    const dateStr = sanitizeDateOnly(reportDate);
+    if (!dateStr) {
+      const err = new Error('Tanggal laporan tidak valid');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const nextLocked = Boolean(isLocked);
+
+    await dbTransaction(async (conn) => {
+      const [existingRows] = await conn.execute(
+        `SELECT id, is_locked FROM cashier_daily_reports WHERE branch_id = ? AND report_date = ? LIMIT 1`,
+        [branchId, dateStr]
+      );
+
+      let reportId;
+      if (existingRows.length > 0) {
+        reportId = existingRows[0].id;
+        if (nextLocked) {
+          await conn.execute(
+            `UPDATE cashier_daily_reports SET is_locked = 1, locked_by = ?, locked_at = NOW() WHERE id = ?`,
+            [user?.id || null, reportId]
+          );
+        } else {
+          await conn.execute(
+            `UPDATE cashier_daily_reports SET is_locked = 0, locked_by = NULL, locked_at = NULL WHERE id = ?`,
+            [reportId]
+          );
+        }
+      } else {
+        const [ins] = await conn.execute(
+          `INSERT INTO cashier_daily_reports (branch_id, report_date, status, is_locked, locked_by, locked_at, auto_sync_omzet)
+           VALUES (?, ?, 'draft', ?, ?, ${nextLocked ? 'NOW()' : 'NULL'}, 1)`,
+          [branchId, dateStr, nextLocked ? 1 : 0, nextLocked ? (user?.id || null) : null]
+        );
+        reportId = ins.insertId;
+      }
+
+      const action = nextLocked ? 'lock_report' : 'unlock_report';
+      const summary = nextLocked
+        ? `Mengunci laporan kasir tanggal ${dateStr} (kasir tidak dapat mengubah data)`
+        : `Membuka kunci laporan kasir tanggal ${dateStr} (kasir dapat mengubah data kembali)`;
+
+      await conn.execute(
+        `INSERT INTO cashier_report_logs (report_id, branch_id, report_date, user_id, user_name, user_role, action, summary, changes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          reportId,
+          branchId,
+          dateStr,
+          user?.id || null,
+          user?.name || user?.email || 'Admin',
+          user?.role || '',
+          action,
+          summary.slice(0, 500),
+          JSON.stringify([
+            {
+              field: 'is_locked',
+              label: 'Kunci Tanggal Kasir',
+              oldValue: existingRows.length > 0 ? Boolean(existingRows[0].is_locked) : false,
+              newValue: nextLocked
+            }
+          ])
+        ]
+      );
+    });
+
+    return this.getDailyReport(branchId, dateStr);
   }
 
   static async _normalizeAndValidateSalesChannels(
@@ -2767,9 +2970,13 @@ class CashierReport {
     return this.getReportSnapshotById(reportId);
   }
 
-  static async addNote({ reportId, branchId, noteType, content, user }) {
+  static async addNote({ reportId, branchId, noteType, content, attachments = [], user }) {
     const allowedTypes = ['info', 'revisi', 'terverifikasi'];
     const safeType = allowedTypes.includes(noteType) ? noteType : 'info';
+    const cleanAttachments = (Array.isArray(attachments) ? attachments : [])
+      .map((u) => String(u || '').trim())
+      .filter(Boolean);
+    const attachmentsJson = cleanAttachments.length > 0 ? JSON.stringify(cleanAttachments) : null;
 
     return await dbTransaction(async (conn) => {
       const [reports] = await conn.execute(
@@ -2782,9 +2989,9 @@ class CashierReport {
       const rep = reports[0];
 
       const [ins] = await conn.execute(
-        `INSERT INTO cashier_report_notes (report_id, user_id, user_name, user_role, note_type, content, is_resolved)
-         VALUES (?, ?, ?, ?, ?, ?, 0)`,
-        [reportId, user?.id || null, user?.name || user?.email || 'Admin', user?.role || 'admin', safeType, content]
+        `INSERT INTO cashier_report_notes (report_id, user_id, user_name, user_role, note_type, content, attachments, is_resolved)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+        [reportId, user?.id || null, user?.name || user?.email || 'Admin', user?.role || 'admin', safeType, content || '', attachmentsJson]
       );
 
       if (safeType === 'revisi' && rep.status === 'reviewed') {
@@ -2822,6 +3029,7 @@ class CashierReport {
       const [noteRows] = await conn.execute(`SELECT * FROM cashier_report_notes WHERE id = ?`, [ins.insertId]);
       return {
         ...noteRows[0],
+        attachments: parseJsonArraySafe(noteRows[0]?.attachments),
         is_resolved: Boolean(noteRows[0].is_resolved)
       };
     });
@@ -3111,7 +3319,8 @@ class CashierReport {
           paymentMethods: branchPaymentMethodRows,
           bankAccounts: branchBankRows,
           context: 'dp',
-          allowKeywordFallback: true
+          allowKeywordFallback: true,
+          preferDirectBank: section === 'dp_deposit'
         });
         let settlementResolved = resolveOrderPaymentMethod({
           rawPaymentMethodId: raw.settlement_payment_method_id,
@@ -3240,6 +3449,49 @@ class CashierReport {
           );
         }
         upsertedCount += 1;
+      }
+
+      // Clean up stale duplicates of the same external_reference_id on other dates (e.g. when order date changed)
+      const upsertedExtRefs = Array.from(
+        new Set(
+          (Array.isArray(orders) ? orders : [])
+            .map((raw) => (raw?.external_reference_id ? String(raw.external_reference_id).trim() : ''))
+            .filter(Boolean)
+        )
+      );
+      if (upsertedExtRefs.length > 0) {
+        const refPlaceholders = upsertedExtRefs.map(() => '?').join(',');
+        const [staleOtherDateRows] = await conn.execute(
+          `SELECT cro.id, cro.report_id
+           FROM cashier_report_orders cro
+           JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+           WHERE cdr.branch_id = ?
+             AND cro.report_id != ?
+             AND cro.external_source = ?
+             AND cro.external_reference_id IN (${refPlaceholders})`,
+          [branchId, reportId, externalSource, ...upsertedExtRefs]
+        );
+        if (staleOtherDateRows.length > 0) {
+          const staleIds = staleOtherDateRows.map((r) => r.id);
+          const staleReportIds = [...new Set(staleOtherDateRows.map((r) => r.report_id))];
+          const idPlaceholders = staleIds.map(() => '?').join(',');
+          await conn.execute(
+            `DELETE FROM cashier_report_orders WHERE id IN (${idPlaceholders})`,
+            staleIds
+          );
+          for (const staleReportId of staleReportIds) {
+            const [staleSumRows] = await conn.execute(
+              `SELECT COALESCE(SUM(tf_bca_amount + tf_mandiri_amount), 0) as total_admin
+               FROM cashier_report_orders
+               WHERE report_id = ? AND order_section = 'admin_pesanan'`,
+              [staleReportId]
+            );
+            await conn.execute(
+              `UPDATE cashier_daily_reports SET admin_pesanan_total = ? WHERE id = ?`,
+              [round2(staleSumRows[0]?.total_admin || 0), staleReportId]
+            );
+          }
+        }
       }
 
       // Recompute admin_pesanan_total from all admin_pesanan rows (synced + manual)
@@ -3412,10 +3664,23 @@ class CashierReport {
    * - Active if not explicitly picked up on/before `cutoffDate` AND (`planned_pickup_date` is empty OR `planned_pickup_date > cutoffDate`)
    * - Calculates actual cash received (`DP` only when unpaid/partially paid as of `cutoffDate`; full `TOTAL` when settled/paid upfront)
    */
-  static async getDepositBalance({ branchId, asOfDate = null }) {
+  static async getDepositBalance({ branchId, asOfDate = null, month = null, year = null }) {
     await ensureOrderPaymentMethodColumns();
 
     const cutoffDate = sanitizeDateOnly(asOfDate) || getJakartaTodayDateOnly();
+    const parsedMonth = Number.isFinite(Number(month)) ? parseInt(month, 10) : null;
+    const parsedYear = Number.isFinite(Number(year)) ? parseInt(year, 10) : null;
+    const hasMonthFilter = Boolean(
+      parsedMonth && parsedMonth >= 1 && parsedMonth <= 12 && parsedYear && parsedYear >= 2000 && parsedYear <= 2100
+    );
+    let periodStart = null;
+    let periodEnd = null;
+    if (hasMonthFilter) {
+      const mStr = String(parsedMonth).padStart(2, '0');
+      const lastDay = new Date(parsedYear, parsedMonth, 0).getDate();
+      periodStart = `${parsedYear}-${mStr}-01`;
+      periodEnd = `${parsedYear}-${mStr}-${String(lastDay).padStart(2, '0')}`;
+    }
     const branchConfig = await this.getBranchConfig(branchId);
     const isTokoOnline = branchConfig?.order_template === 'toko_online';
 
@@ -3424,15 +3689,18 @@ class CashierReport {
               DATE_FORMAT(cdr.report_date, '%Y-%m-%d') AS report_date_str,
               pm_dp.name AS dp_payment_method_name,
               pm_set.name AS settlement_payment_method_name,
-              ba.name AS bank_account_name,
-              ba_set.name AS settlement_bank_account_name
+              COALESCE(ba_pm_dp.name, ba.name) AS bank_account_name,
+              COALESCE(ba_pm_set.name, ba_set.name) AS settlement_bank_account_name
        FROM cashier_report_orders cro
        INNER JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
        LEFT JOIN payment_methods pm_dp ON cro.dp_payment_method_id = pm_dp.id
        LEFT JOIN payment_methods pm_set ON cro.settlement_payment_method_id = pm_set.id
        LEFT JOIN bank_accounts ba ON cro.bank_account_id = ba.id
+       LEFT JOIN bank_accounts ba_pm_dp ON pm_dp.default_bank_account_id = ba_pm_dp.id
        LEFT JOIN bank_accounts ba_set ON cro.settlement_bank_account_id = ba_set.id
+       LEFT JOIN bank_accounts ba_pm_set ON pm_set.default_bank_account_id = ba_pm_set.id
        WHERE cdr.branch_id = ?
+         AND cdr.status != 'draft'
          AND cro.order_section IN ('dp_deposit', 'admin_pesanan')
        ORDER BY cdr.report_date ASC, cro.sort_order ASC, cro.id ASC`,
       [branchId]
@@ -3497,6 +3765,7 @@ class CashierReport {
     const activeItems = [];
     const releasedItems = [];
     const channelStatsMap = new Map();
+    const ledgerMasukEntries = [];
 
     const addChannelStat = (label, bankAccountName, amount) => {
       if (amount <= 0) return;
@@ -3539,18 +3808,19 @@ class CashierReport {
       const settlementAmt = round2(r.settlement_amount);
 
       const dpPaidAsOf = dpAmt > 0 && (!dpDate || dpDate <= cutoffDate) ? dpAmt : 0;
+      // Settlement is only considered paid when settlement_transfer_date is filled (and <= cutoffDate);
+      // otherwise settlement_amount represents remaining unpaid balance ("SISA PELUNASAN").
       const settledDateAsOf = Boolean(settledDate && settledDate <= cutoffDate);
-      const settledAmtAsOf = settlementAmt > 0 && (!settledDate || settledDate <= cutoffDate);
 
       let depositAmount = 0;
       let remainingToPay = 0;
       let paymentStatus = 'paid';
 
-      if (dpPaidAsOf > 0 && !settledDateAsOf && !settledAmtAsOf) {
+      if (dpPaidAsOf > 0 && !settledDateAsOf) {
         depositAmount = dpPaidAsOf;
         remainingToPay = Math.max(0, round2(totalOrder - depositAmount));
         paymentStatus = remainingToPay > 0 ? 'dp' : 'paid';
-      } else if (dpPaidAsOf > 0 && (settledDateAsOf || settledAmtAsOf)) {
+      } else if (dpPaidAsOf > 0 && settledDateAsOf) {
         depositAmount = settlementAmt > 0 ? Math.min(totalOrder, round2(dpPaidAsOf + settlementAmt)) : totalOrder;
         remainingToPay = Math.max(0, round2(totalOrder - depositAmount));
         paymentStatus = remainingToPay > 0 ? 'dp' : 'paid';
@@ -3631,7 +3901,279 @@ class CashierReport {
       } else {
         releasedItems.push(formattedItem);
       }
+
+      // Build Ledger "Masuk" entries (DP / Lunas di muka into customer deposit)
+      if (dpPaidAsOf > 0 && settledDateAsOf && dpDate && settledDate && dpDate !== settledDate) {
+        ledgerMasukEntries.push({
+          id: `cro_${r.id}_dp`,
+          sort_order: Number(r.id) * 10,
+          date: dpDate,
+          direction: 'masuk',
+          source_type: 'dp_deposit',
+          sub_type: 'dp',
+          customer_name: r.customer_name || '-',
+          account_holder_name: formattedItem.account_holder_name,
+          description: `DP Masuk — ${r.customer_name || '-'}`,
+          notes: r.notes || '',
+          channel_name: dpLabel || '-',
+          bank_account_name: r.bank_account_name || null,
+          amount: dpPaidAsOf,
+          report_date: reportDate,
+          report_id: Number(r.report_id),
+          order_id: Number(r.id),
+          planned_pickup_date: plannedDate
+        });
+        const settledPortion = Math.max(0, round2(depositAmount - dpPaidAsOf));
+        if (settledPortion > 0) {
+          ledgerMasukEntries.push({
+            id: `cro_${r.id}_lunas`,
+            sort_order: Number(r.id) * 10 + 1,
+            date: settledDate,
+            direction: 'masuk',
+            source_type: 'dp_deposit',
+            sub_type: 'lunas',
+            customer_name: r.customer_name || '-',
+            account_holder_name: formattedItem.account_holder_name,
+            description: `Pelunasan Order — ${r.customer_name || '-'}`,
+            notes: r.notes || '',
+            channel_name: setLabel || '-',
+            bank_account_name: r.settlement_bank_account_name || r.bank_account_name || null,
+            amount: settledPortion,
+            report_date: reportDate,
+            report_id: Number(r.report_id),
+            order_id: Number(r.id),
+            planned_pickup_date: plannedDate
+          });
+        }
+      } else {
+        const entryDate = (dpPaidAsOf > 0 ? (dpDate || settledDate) : settledDate) || reportDate;
+        const entrySubType = paymentStatus === 'dp' ? 'dp' : 'lunas';
+        ledgerMasukEntries.push({
+          id: `cro_${r.id}`,
+          sort_order: Number(r.id) * 10,
+          date: entryDate,
+          direction: 'masuk',
+          source_type: 'dp_deposit',
+          sub_type: entrySubType,
+          customer_name: r.customer_name || '-',
+          account_holder_name: formattedItem.account_holder_name,
+          description: `${entrySubType === 'dp' ? 'DP Masuk' : 'Lunas di muka'} — ${r.customer_name || '-'}`,
+          notes: r.notes || '',
+          channel_name: primaryChannel || '-',
+          bank_account_name: primaryBank,
+          amount: depositAmount,
+          report_date: reportDate,
+          report_id: Number(r.report_id),
+          order_id: Number(r.id),
+          planned_pickup_date: plannedDate
+        });
+      }
     }
+
+    // Build Ledger "Keluar" entries (Counterpart: payment methods flagged is_dp_settlement = 1 recognized as omzet)
+    const [croiKeluarRows, tidKeluarRows] = await Promise.all([
+      query(
+        `SELECT
+           croi.id,
+           croi.report_id,
+           DATE_FORMAT(cdr.report_date, '%Y-%m-%d') AS report_date_str,
+           COALESCE(pm.name, croi.channel_name) AS channel_name,
+           COALESCE(ba_pm.name, ba_croi.name) AS bank_account_name,
+           CASE WHEN croi.amount_cashier > 0 THEN croi.amount_cashier ELSE croi.amount_app END AS amount,
+           croi.notes
+         FROM cashier_report_omzet_items croi
+         INNER JOIN cashier_daily_reports cdr ON croi.report_id = cdr.id
+         INNER JOIN payment_methods pm ON croi.payment_method_id = pm.id
+         LEFT JOIN bank_accounts ba_pm ON pm.default_bank_account_id = ba_pm.id
+         LEFT JOIN bank_accounts ba_croi ON croi.bank_account_id = ba_croi.id
+         WHERE cdr.branch_id = ?
+           AND cdr.status != 'draft'
+           AND DATE(cdr.report_date) <= ?
+           AND pm.is_dp_settlement = 1
+           AND (CASE WHEN croi.amount_cashier > 0 THEN croi.amount_cashier ELSE croi.amount_app END) > 0
+         ORDER BY cdr.report_date ASC, croi.id ASC`,
+        [branchId, cutoffDate]
+      ),
+      query(
+        `SELECT
+           tid.id,
+           t.id AS transaction_id,
+           DATE_FORMAT(t.transaction_date, '%Y-%m-%d') AS report_date_str,
+           pm.name AS channel_name,
+           COALESCE(ba_pm.name, ba_tid.name) AS bank_account_name,
+           CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE tid.amount_app END AS amount,
+           t.note AS notes
+         FROM transaction_income_details tid
+         INNER JOIN transactions t ON tid.transaction_id = t.id
+         INNER JOIN payment_methods pm ON tid.payment_method_id = pm.id
+         LEFT JOIN bank_accounts ba_pm ON pm.default_bank_account_id = ba_pm.id
+         LEFT JOIN bank_accounts ba_tid ON tid.bank_account_id = ba_tid.id
+         WHERE t.branch_id = ?
+           AND t.status_deleted = false
+           AND (t.is_draft = false OR t.is_draft IS NULL)
+           AND DATE(t.transaction_date) <= ?
+           AND pm.is_dp_settlement = 1
+           AND (CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE tid.amount_app END) > 0
+           AND t.id NOT IN (
+             SELECT omzet_transaction_id
+             FROM cashier_daily_reports
+             WHERE branch_id = ? AND omzet_transaction_id IS NOT NULL
+           )
+         ORDER BY DATE(t.transaction_date) ASC, tid.id ASC`,
+        [branchId, cutoffDate, branchId]
+      )
+    ]);
+
+    const ledgerKeluarEntries = [
+      ...croiKeluarRows.map((row) => ({
+        id: `croi_${row.id}`,
+        sort_order: Number(row.id),
+        date: row.report_date_str,
+        direction: 'keluar',
+        source_type: 'dp_settlement',
+        sub_type: 'settlement',
+        customer_name: row.channel_name || 'Pelunasan DP',
+        account_holder_name: '',
+        description: `Pelunasan DP (Detail Omzet) — ${row.channel_name || '-'}`,
+        notes: row.notes || '',
+        channel_name: row.channel_name || '-',
+        bank_account_name: row.bank_account_name || null,
+        amount: round2(row.amount),
+        report_date: row.report_date_str,
+        report_id: Number(row.report_id),
+        order_id: null,
+        planned_pickup_date: null
+      })),
+      ...tidKeluarRows.map((row) => ({
+        id: `tid_${row.id}`,
+        sort_order: Number(row.id),
+        date: row.report_date_str,
+        direction: 'keluar',
+        source_type: 'dp_settlement_tx',
+        sub_type: 'settlement',
+        customer_name: row.channel_name || 'Pelunasan DP',
+        account_holder_name: '',
+        description: `Pelunasan DP (Transaksi) — ${row.channel_name || '-'}`,
+        notes: row.notes || '',
+        channel_name: row.channel_name || '-',
+        bank_account_name: row.bank_account_name || null,
+        amount: round2(row.amount),
+        report_date: row.report_date_str,
+        report_id: null,
+        order_id: null,
+        planned_pickup_date: null
+      }))
+    ];
+
+    const ledgerChrono = [...ledgerMasukEntries, ...ledgerKeluarEntries].sort((a, b) => {
+      const dA = String(a.date || '');
+      const dB = String(b.date || '');
+      if (dA !== dB) return dA.localeCompare(dB);
+      const rA = a.direction === 'masuk' ? 0 : 1;
+      const rB = b.direction === 'masuk' ? 0 : 1;
+      if (rA !== rB) return rA - rB;
+      return (a.sort_order || 0) - (b.sort_order || 0);
+    });
+
+    let runningBalance = 0;
+    let totalMasuk = 0;
+    let totalKeluar = 0;
+    let masukCount = 0;
+    let keluarCount = 0;
+    let openingBalance = 0;
+    let periodMasuk = 0;
+    let periodKeluar = 0;
+    let periodMasukCount = 0;
+    let periodKeluarCount = 0;
+    const periodEntries = [];
+    const ledgerBankMap = new Map();
+
+    for (const entry of ledgerChrono) {
+      const signedAmt = entry.direction === 'masuk' ? entry.amount : -entry.amount;
+      runningBalance = round2(runningBalance + signedAmt);
+      if (entry.direction === 'masuk') {
+        totalMasuk = round2(totalMasuk + entry.amount);
+        masukCount += 1;
+      } else {
+        totalKeluar = round2(totalKeluar + entry.amount);
+        keluarCount += 1;
+      }
+      entry.running_balance = runningBalance;
+
+      const entryDate = String(entry.date || '');
+      const isBeforePeriod = Boolean(hasMonthFilter && periodStart && entryDate < periodStart);
+      const isInPeriod = !hasMonthFilter || (Boolean(periodStart && periodEnd && entryDate >= periodStart && entryDate <= periodEnd));
+
+      if (isBeforePeriod) {
+        openingBalance = round2(openingBalance + signedAmt);
+      } else if (isInPeriod) {
+        periodEntries.push(entry);
+        if (entry.direction === 'masuk') {
+          periodMasuk = round2(periodMasuk + entry.amount);
+          periodMasukCount += 1;
+        } else {
+          periodKeluar = round2(periodKeluar + entry.amount);
+          periodKeluarCount += 1;
+        }
+      }
+
+      const bankLabel = String(entry.bank_account_name || '').trim() || entry.channel_name || 'Lainnya';
+      const bankKey = bankLabel.toLowerCase();
+      if (!ledgerBankMap.has(bankKey)) {
+        ledgerBankMap.set(bankKey, {
+          bank_account_name: bankLabel,
+          bank_family: detectBankFamily(bankLabel) || detectBankFamily(entry.channel_name) || 'other',
+          masuk_amount: 0,
+          keluar_amount: 0,
+          balance: 0,
+          masuk_count: 0,
+          keluar_count: 0,
+          opening_balance: 0,
+          period_masuk: 0,
+          period_keluar: 0,
+          closing_balance: 0
+        });
+      }
+      const bankStat = ledgerBankMap.get(bankKey);
+      if (entry.direction === 'masuk') {
+        bankStat.masuk_amount = round2(bankStat.masuk_amount + entry.amount);
+        bankStat.masuk_count += 1;
+      } else {
+        bankStat.keluar_amount = round2(bankStat.keluar_amount + entry.amount);
+        bankStat.keluar_count += 1;
+      }
+      bankStat.balance = round2(bankStat.masuk_amount - bankStat.keluar_amount);
+      if (isBeforePeriod) {
+        bankStat.opening_balance = round2(bankStat.opening_balance + signedAmt);
+      } else if (isInPeriod) {
+        if (entry.direction === 'masuk') {
+          bankStat.period_masuk = round2(bankStat.period_masuk + entry.amount);
+        } else {
+          bankStat.period_keluar = round2(bankStat.period_keluar + entry.amount);
+        }
+      }
+      bankStat.closing_balance = round2(bankStat.opening_balance + bankStat.period_masuk - bankStat.period_keluar);
+    }
+
+    const ledgerEntriesDesc = [...periodEntries].reverse();
+    const ledgerSummary = {
+      total_masuk: totalMasuk,
+      total_keluar: totalKeluar,
+      saldo_akhir: round2(totalMasuk - totalKeluar),
+      masuk_count: masukCount,
+      keluar_count: keluarCount,
+      total_count: ledgerChrono.length,
+      opening_balance: openingBalance,
+      period_masuk: periodMasuk,
+      period_keluar: periodKeluar,
+      closing_balance: round2(openingBalance + periodMasuk - periodKeluar),
+      period_masuk_count: periodMasukCount,
+      period_keluar_count: periodKeluarCount,
+      period_count: periodEntries.length
+    };
+    const ledgerByBank = Array.from(ledgerBankMap.values()).sort(
+      (a, b) => Math.abs(b.balance) - Math.abs(a.balance) || b.masuk_amount - a.masuk_amount
+    );
 
     activeItems.sort((a, b) => {
       const pA = a.planned_pickup_date || '9999-12-31';
@@ -3647,6 +4189,13 @@ class CashierReport {
       return b.id - a.id;
     });
 
+    const filteredReleasedItems = hasMonthFilter
+      ? releasedItems.filter((item) => {
+          const d = item.actual_pickup_date || item.planned_pickup_date || item.report_date || '';
+          return Boolean(periodStart && periodEnd && d >= periodStart && d <= periodEnd);
+        })
+      : releasedItems.slice(0, 100);
+
     const activeDpItems = activeItems.filter((i) => i.payment_status === 'dp');
     const activePaidItems = activeItems.filter((i) => i.payment_status === 'paid');
 
@@ -3661,16 +4210,22 @@ class CashierReport {
       active_paid_count: activePaidItems.length,
       active_paid_amount: round2(activePaidItems.reduce((s, i) => s + i.deposit_amount, 0)),
       by_channel: Array.from(channelStatsMap.values()).sort((a, b) => b.total_amount - a.total_amount),
-      released_count: releasedItems.length,
-      released_deposit_total: round2(releasedItems.reduce((s, i) => s + i.deposit_amount, 0))
+      released_count: hasMonthFilter ? filteredReleasedItems.length : releasedItems.length,
+      released_total_count: releasedItems.length,
+      released_deposit_total: round2(filteredReleasedItems.reduce((s, i) => s + i.deposit_amount, 0))
     };
 
     return {
       as_of_date: cutoffDate,
+      month: hasMonthFilter ? parsedMonth : null,
+      year: hasMonthFilter ? parsedYear : null,
       order_template: branchConfig?.order_template || 'outlet',
       summary,
       active_items: activeItems,
-      released_items: releasedItems.slice(0, 100)
+      released_items: filteredReleasedItems,
+      ledger_summary: ledgerSummary,
+      ledger_by_bank: ledgerByBank,
+      ledger_entries: ledgerEntriesDesc
     };
   }
 

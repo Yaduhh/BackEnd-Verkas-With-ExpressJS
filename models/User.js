@@ -4,10 +4,15 @@ const bcrypt = require('bcrypt');
 let _schemaEnsured = false;
 let _schemaPromise = null;
 
+const VALID_ADMIN_DIVISIONS = ['general', 'ar', 'ap', 'ar_ap'];
+const normalizeAdminDivision = (val) =>
+  VALID_ADMIN_DIVISIONS.includes(val) ? val : 'general';
+
 const normalizePermissions = (row) => {
   if (!row) return null;
   return {
     ...row,
+    admin_division: normalizeAdminDivision(row.admin_division),
     can_create: row.can_create === 0 || row.can_create === false ? false : true,
     can_edit: row.can_edit === 0 || row.can_edit === false ? false : true,
     can_delete: row.can_delete === 0 || row.can_delete === false ? false : true,
@@ -24,6 +29,7 @@ class User {
         'ALTER TABLE users ADD COLUMN can_create TINYINT(1) NOT NULL DEFAULT 1',
         'ALTER TABLE users ADD COLUMN can_edit TINYINT(1) NOT NULL DEFAULT 1',
         'ALTER TABLE users ADD COLUMN can_delete TINYINT(1) NOT NULL DEFAULT 1',
+        "ALTER TABLE users ADD COLUMN admin_division ENUM('general', 'ar', 'ap', 'ar_ap') NOT NULL DEFAULT 'general' AFTER role",
       ];
       for (const stmt of alterStmts) {
         try {
@@ -121,7 +127,7 @@ class User {
   static async findById(id) {
     await this.ensurePermissionColumns();
     const results = await query(
-      'SELECT id, email, name, role, created_by, can_create, can_edit, can_delete, created_at, updated_at, web_session_token FROM users WHERE id = ? AND status_deleted = false',
+      'SELECT id, email, name, role, admin_division, created_by, can_create, can_edit, can_delete, created_at, updated_at, web_session_token FROM users WHERE id = ? AND status_deleted = false',
       [id]
     );
     return normalizePermissions(results[0] || null);
@@ -138,17 +144,19 @@ class User {
   }
 
   // Create user
-  static async create({ email, password, name, role = 'admin', createdBy = null, canCreate = true, canEdit = true, canDelete = true }) {
+  static async create({ email, password, name, role = 'admin', adminDivision = 'general', createdBy = null, canCreate = true, canEdit = true, canDelete = true }) {
     await this.ensurePermissionColumns();
     const passwordHash = await bcrypt.hash(password, 10);
+    const resolvedDivision = role === 'admin' ? normalizeAdminDivision(adminDivision) : 'general';
     const result = await query(
-      `INSERT INTO users (email, password_hash, name, role, status_deleted, created_by, can_create, can_edit, can_delete)
-       VALUES (?, ?, ?, ?, false, ?, ?, ?, ?)`,
+      `INSERT INTO users (email, password_hash, name, role, admin_division, status_deleted, created_by, can_create, can_edit, can_delete)
+       VALUES (?, ?, ?, ?, ?, false, ?, ?, ?, ?)`,
       [
         email,
         passwordHash,
         name,
         role,
+        resolvedDivision,
         createdBy,
         canCreate === false || canCreate === 0 ? 0 : 1,
         canEdit === false || canEdit === 0 ? 0 : 1,
@@ -159,7 +167,7 @@ class User {
   }
 
   // Update user
-  static async update(id, { name, email, role, createdBy, canCreate, canEdit, canDelete }) {
+  static async update(id, { name, email, role, adminDivision, createdBy, canCreate, canEdit, canDelete }) {
     await this.ensurePermissionColumns();
     const updates = [];
     const params = [];
@@ -175,6 +183,10 @@ class User {
     if (role !== undefined) {
       updates.push('role = ?');
       params.push(role);
+    }
+    if (adminDivision !== undefined) {
+      updates.push('admin_division = ?');
+      params.push(normalizeAdminDivision(adminDivision));
     }
     if (createdBy !== undefined) {
       updates.push('created_by = ?');
@@ -289,7 +301,7 @@ class User {
 
     // Build query: get admins/kasir created by this owner/team members OR admins/kasir that are PIC in owner's branches
     let sql = `
-      SELECT DISTINCT u.id, u.email, u.name, u.role, u.created_by, u.can_create, u.can_edit, u.can_delete, u.created_at, u.updated_at
+      SELECT DISTINCT u.id, u.email, u.name, u.role, u.admin_division, u.created_by, u.can_create, u.can_edit, u.can_delete, u.created_at, u.updated_at
       FROM users u
       WHERE u.role IN ('admin', 'kasir')
       AND u.status_deleted = false
@@ -357,7 +369,7 @@ class User {
     ])];
 
     let sql = `
-      SELECT DISTINCT u.id, u.email, u.name, u.role, u.created_by, u.can_create, u.can_edit, u.can_delete, u.created_at, u.updated_at
+      SELECT DISTINCT u.id, u.email, u.name, u.role, u.admin_division, u.created_by, u.can_create, u.can_edit, u.can_delete, u.created_at, u.updated_at
       FROM users u
       WHERE u.status_deleted = false
       AND u.role IN ('owner', 'co-owner', 'admin', 'kasir')

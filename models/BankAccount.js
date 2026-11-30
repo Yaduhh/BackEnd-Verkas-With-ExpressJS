@@ -1,6 +1,47 @@
 const { query } = require('../config/database');
 const { ensurePettyCashLockColumn, normalizeLockBankFlag } = require('../utils/pettyCashHelper');
 
+// Opsi 1: Exclude payment methods configured with is_dp_settlement = 1 from transaction_income_details (already credited from dp_deposit on transfer date)
+const DP_METHOD_EXCLUDE_SQL = `COALESCE(pm_tid.is_dp_settlement, 0) = 0`;
+const DP_DEPOSIT_DATE_SQL = `COALESCE(cro.dp_transfer_date, cro.settlement_transfer_date, cdr.report_date)`;
+const DP_DEPOSIT_RECEIVED_SQL = `
+  CASE
+    WHEN cro.dp_amount > 0 AND cro.settlement_transfer_date IS NULL
+      THEN cro.dp_amount
+    WHEN cro.dp_amount > 0 AND cro.settlement_transfer_date IS NOT NULL
+      THEN CASE
+        WHEN COALESCE(cro.settlement_amount, 0) > 0
+          THEN LEAST(
+            CASE WHEN cro.total_amount > 0 THEN cro.total_amount ELSE cro.product_total_amount + COALESCE(cro.ongkir_amount, 0) END,
+            cro.dp_amount + cro.settlement_amount
+          )
+        ELSE (CASE WHEN cro.total_amount > 0 THEN cro.total_amount ELSE cro.product_total_amount + COALESCE(cro.ongkir_amount, 0) END)
+      END
+    ELSE (CASE WHEN cro.total_amount > 0 THEN cro.total_amount ELSE cro.product_total_amount + COALESCE(cro.ongkir_amount, 0) END)
+  END
+`;
+const DP_DEPOSIT_DEDUP_SQL = `
+  (
+    cro.external_source IS NULL
+    OR cro.external_source != 'pesan_bosgil'
+    OR cro.external_reference_id IS NULL
+    OR NOT EXISTS (
+      SELECT 1
+      FROM cashier_report_orders cro2
+      JOIN cashier_daily_reports cdr2 ON cro2.report_id = cdr2.id
+      WHERE cro2.order_section = 'dp_deposit'
+        AND cro2.external_source = 'pesan_bosgil'
+        AND cdr2.branch_id = cdr.branch_id
+        AND cdr2.status != 'draft'
+        AND SUBSTRING_INDEX(cro2.external_reference_id, '_dep', 1) = SUBSTRING_INDEX(cro.external_reference_id, '_dep', 1)
+        AND (
+          cdr2.report_date > cdr.report_date
+          OR (cdr2.report_date = cdr.report_date AND cro2.id > cro.id)
+        )
+    )
+  )
+`;
+
 let columnsReadyPromise = null;
 
 async function ensureInitialBalanceColumns() {
@@ -101,10 +142,24 @@ const BALANCE_SQL = `
             (SELECT SUM(CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE COALESCE(tid.amount_app, 0) END)
              FROM transaction_income_details tid
              JOIN transactions t ON tid.transaction_id = t.id
+             LEFT JOIN payment_methods pm_tid ON tid.payment_method_id = pm_tid.id
              WHERE tid.bank_account_id = ba.id
                AND t.status_deleted = false
                AND (t.is_draft = false OR t.is_draft IS NULL)
+               AND ${DP_METHOD_EXCLUDE_SQL}
                AND (ba.initial_balance_date IS NULL OR DATE(t.transaction_date) >= ba.initial_balance_date)),
+            0
+          )
+          +
+          COALESCE(
+            (SELECT SUM(${DP_DEPOSIT_RECEIVED_SQL})
+             FROM cashier_report_orders cro
+             JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+             WHERE cro.bank_account_id = ba.id
+               AND cro.order_section = 'dp_deposit'
+               AND cdr.status != 'draft'
+               AND ${DP_DEPOSIT_DEDUP_SQL}
+               AND (ba.initial_balance_date IS NULL OR ${DP_DEPOSIT_DATE_SQL} >= ba.initial_balance_date)),
             0
           )
           -
@@ -618,16 +673,18 @@ class BankAccount {
     if (validFilterBranchId) directIncomeParams.push(validFilterBranchId);
     const [directIncome] = await query(directIncomeSql, directIncomeParams);
 
-    // 2. Income Details Summary (Omzet kasir / apps — respects cut-off date when set)
+    // 2. Income Details Summary (Omzet kasir / apps — respects cut-off date when set, excludes DP channels)
     const incomeDetailsSql = `
       SELECT 
         COALESCE(SUM(CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE COALESCE(tid.amount_app, 0) END), 0) as total,
         COUNT(DISTINCT tid.transaction_id) as count
       FROM transaction_income_details tid
       JOIN transactions t ON tid.transaction_id = t.id
+      LEFT JOIN payment_methods pm_tid ON tid.payment_method_id = pm_tid.id
       WHERE tid.bank_account_id = ?
         AND t.status_deleted = false
         AND (t.is_draft = false OR t.is_draft IS NULL)
+        AND ${DP_METHOD_EXCLUDE_SQL}
         ${cutoffDate ? 'AND DATE(t.transaction_date) >= ?' : ''}
         ${validFilterBranchId ? 'AND t.branch_id = ?' : ''}
     `;
@@ -635,6 +692,25 @@ class BankAccount {
     if (cutoffDate) incomeDetailsParams.push(cutoffDate);
     if (validFilterBranchId) incomeDetailsParams.push(validFilterBranchId);
     const [incomeDetails] = await query(incomeDetailsSql, incomeDetailsParams);
+
+    // 2b. DP / Deposit Outlet Receipts Summary (Opsi 1: credits bank balance on DP transfer date)
+    const dpDepositSummarySql = `
+      SELECT
+        COALESCE(SUM(${DP_DEPOSIT_RECEIVED_SQL}), 0) as total,
+        COUNT(cro.id) as count
+      FROM cashier_report_orders cro
+      JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+      WHERE cro.bank_account_id = ?
+        AND cro.order_section = 'dp_deposit'
+        AND cdr.status != 'draft'
+        AND ${DP_DEPOSIT_DEDUP_SQL}
+        ${cutoffDate ? `AND ${DP_DEPOSIT_DATE_SQL} >= ?` : ''}
+        ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
+    `;
+    const dpDepositParams = [id];
+    if (cutoffDate) dpDepositParams.push(cutoffDate);
+    if (validFilterBranchId) dpDepositParams.push(validFilterBranchId);
+    const [dpDeposits] = await query(dpDepositSummarySql, dpDepositParams);
 
     // 3. Operational Expenses Summary (respects cut-off date when set)
     const expensesSql = `
@@ -779,7 +855,7 @@ class BankAccount {
     const allocations = await query(allocationsSql, allocationsParams);
 
     const totalAllocations = allocations.reduce((sum, a) => sum + Number(a.allocated_amount || 0), 0);
-    const totalIncome = Number(directIncome.total) + Number(incomeDetails.total);
+    const totalIncome = Number(directIncome.total) + Number(incomeDetails.total) + Number(dpDeposits.total || 0);
     const totalExpense = Number(expenses.total) + Number(pettyCashExpenses.total);
     const totalExpenseCount = Number(expenses.count || 0) + Number(pettyCashExpenses.count || 0);
     const totalTransferIn = Number(transfersIn.total) + Number(pettyCashTopupsIn.total);
@@ -856,11 +932,13 @@ class BankAccount {
       JOIN transactions t ON tid.transaction_id = t.id
       LEFT JOIN categories c ON t.category_id = c.id
       LEFT JOIN payment_methods pm ON tid.payment_method_id = pm.id
+      LEFT JOIN payment_methods pm_tid ON tid.payment_method_id = pm_tid.id
       LEFT JOIN users u ON t.user_id = u.id
       LEFT JOIN branches br ON t.branch_id = br.id
       WHERE tid.bank_account_id = ?
         AND t.status_deleted = false
         AND (t.is_draft = false OR t.is_draft IS NULL)
+        AND ${DP_METHOD_EXCLUDE_SQL}
     `;
     const tidParams = [id];
     if (validFilterBranchId) {
@@ -874,6 +952,47 @@ class BankAccount {
     if (endDate) {
       tidQuery += ' AND DATE(t.transaction_date) <= ?';
       tidParams.push(endDate);
+    }
+
+    let dpDepositQuery = `
+      SELECT
+        CONCAT('dp_dep_', cro.id) as unique_id,
+        cdr.id as reference_id,
+        'dp_deposit' as source_type,
+        'income' as mutation_type,
+        ${DP_DEPOSIT_RECEIVED_SQL} as amount,
+        DATE_FORMAT(${DP_DEPOSIT_DATE_SQL}, '%Y-%m-%d') as date,
+        cdr.created_at,
+        CONCAT(COALESCE(pm.name, cro.dp_channel, 'DP / Deposit'), ' (Deposit Outlet)') as category_name,
+        CONCAT('DP ', COALESCE(cro.customer_name, '-'), CASE WHEN cro.planned_pickup_date IS NOT NULL THEN CONCAT(' (Ambil: ', DATE_FORMAT(cro.planned_pickup_date, '%d %b %Y'), ')') ELSE '' END) as description,
+        cdr.created_by_names as user_name,
+        NULL as lampiran,
+        NULL as from_account_name,
+        NULL as to_account_name,
+        cdr.branch_id,
+        br.name as branch_name
+      FROM cashier_report_orders cro
+      JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+      LEFT JOIN payment_methods pm ON cro.dp_payment_method_id = pm.id
+      LEFT JOIN branches br ON cdr.branch_id = br.id
+      WHERE cro.bank_account_id = ?
+        AND cro.order_section = 'dp_deposit'
+        AND cdr.status != 'draft'
+        AND ${DP_DEPOSIT_DEDUP_SQL}
+        AND (${DP_DEPOSIT_RECEIVED_SQL}) > 0
+    `;
+    const dpDepositMutParams = [id];
+    if (validFilterBranchId) {
+      dpDepositQuery += ' AND cdr.branch_id = ?';
+      dpDepositMutParams.push(validFilterBranchId);
+    }
+    if (startDate) {
+      dpDepositQuery += ` AND ${DP_DEPOSIT_DATE_SQL} >= ?`;
+      dpDepositMutParams.push(startDate);
+    }
+    if (endDate) {
+      dpDepositQuery += ` AND ${DP_DEPOSIT_DATE_SQL} <= ?`;
+      dpDepositMutParams.push(endDate);
     }
 
     let ftQuery = `
@@ -1044,7 +1163,7 @@ class BankAccount {
     // Per-branch net contribution breakdown (useful for shared accounts, including savings)
     let branchBreakdown = [];
     if (account.is_shared && Array.isArray(account.shared_branches) && account.shared_branches.length > 1) {
-      const [bIncDir, bIncDet, bExp, bPcExp, bFtIn, bPcTopupIn, bFtOut, bPcTopupOut, bSavingsAlloc] = await Promise.all([
+      const [bIncDir, bIncDet, bDpDep, bExp, bPcExp, bFtIn, bPcTopupIn, bFtOut, bPcTopupOut, bSavingsAlloc] = await Promise.all([
         query(
           `SELECT t.branch_id, COALESCE(SUM(CASE WHEN (t.is_debt_payment = 1 OR t.is_debt_payment = true) THEN COALESCE(t.paid_amount, 0) ELSE t.amount END), 0) as total
            FROM transactions t
@@ -1057,9 +1176,23 @@ class BankAccount {
           `SELECT t.branch_id, COALESCE(SUM(CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE COALESCE(tid.amount_app, 0) END), 0) as total
            FROM transaction_income_details tid
            JOIN transactions t ON tid.transaction_id = t.id
+           LEFT JOIN payment_methods pm_tid ON tid.payment_method_id = pm_tid.id
            WHERE tid.bank_account_id = ? AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL)
+             AND ${DP_METHOD_EXCLUDE_SQL}
            ${cutoffDate ? 'AND DATE(t.transaction_date) >= ?' : ''}
            GROUP BY t.branch_id`,
+          cutoffDate ? [id, cutoffDate] : [id]
+        ),
+        query(
+          `SELECT cdr.branch_id, COALESCE(SUM(${DP_DEPOSIT_RECEIVED_SQL}), 0) as total
+           FROM cashier_report_orders cro
+           JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+           WHERE cro.bank_account_id = ?
+             AND cro.order_section = 'dp_deposit'
+             AND cdr.status != 'draft'
+             AND ${DP_DEPOSIT_DEDUP_SQL}
+           ${cutoffDate ? `AND ${DP_DEPOSIT_DATE_SQL} >= ?` : ''}
+           GROUP BY cdr.branch_id`,
           cutoffDate ? [id, cutoffDate] : [id]
         ),
         query(
@@ -1136,6 +1269,7 @@ class BankAccount {
       const toMap = (rows) => new Map(rows.map((r) => [Number(r.branch_id), Number(r.total || 0)]));
       const mIncDir = toMap(bIncDir);
       const mIncDet = toMap(bIncDet);
+      const mDpDep = toMap(bDpDep);
       const mExp = toMap(bExp);
       const mPcExp = toMap(bPcExp);
       const mFtIn = toMap(bFtIn);
@@ -1147,7 +1281,7 @@ class BankAccount {
 
       branchBreakdown = account.shared_branches.map((sb) => {
         const bId = Number(sb.id);
-        const inc = (mIncDir.get(bId) || 0) + (mIncDet.get(bId) || 0);
+        const inc = (mIncDir.get(bId) || 0) + (mIncDet.get(bId) || 0) + (mDpDep.get(bId) || 0);
         const exp = (mExp.get(bId) || 0) + (mPcExp.get(bId) || 0);
         const trIn = (mFtIn.get(bId) || 0) + (mPcTopupIn.get(bId) || 0);
         const trOut = (mFtOut.get(bId) || 0) + (mPcTopupOut.get(bId) || 0);
@@ -1168,16 +1302,17 @@ class BankAccount {
       });
     }
 
-    const [txResults, tidResults, ftResults, pctResults, pctTopupResults, pctTopupOutResults] = await Promise.all([
+    const [txResults, tidResults, dpDepResults, ftResults, pctResults, pctTopupResults, pctTopupOutResults] = await Promise.all([
       query(txQuery, txParams),
       query(tidQuery, tidParams),
+      query(dpDepositQuery, dpDepositMutParams),
       query(ftQuery, ftParams),
       query(pctQuery, pctParams),
       query(pctTopupQuery, pctTopupParams),
       query(pctTopupOutQuery, pctTopupOutParams)
     ]);
 
-    let allMutations = [...txResults, ...tidResults, ...ftResults, ...pctResults, ...pctTopupResults, ...pctTopupOutResults];
+    let allMutations = [...txResults, ...tidResults, ...dpDepResults, ...ftResults, ...pctResults, ...pctTopupResults, ...pctTopupOutResults];
 
     // Filter by type
     if (type && type !== 'all') {

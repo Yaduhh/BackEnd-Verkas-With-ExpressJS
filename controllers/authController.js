@@ -335,7 +335,7 @@ const updateUserAccess = async (req, res, next) => {
       });
     }
 
-    const { role, can_create, can_edit, can_delete, name } = req.body;
+    const { role, admin_division, can_create, can_edit, can_delete, name } = req.body;
     const OwnerTeam = require('../models/OwnerTeam');
 
     // CASE 1: Transfer Ownership (promoting a user to 'owner')
@@ -483,9 +483,17 @@ const updateUserAccess = async (req, res, next) => {
       }
     }
 
+    const nextDivision =
+      role && role !== 'admin'
+        ? 'general'
+        : admin_division !== undefined
+        ? admin_division
+        : undefined;
+
     const updatedUser = await User.update(targetId, {
       name: name !== undefined ? name : undefined,
       role: role && ['admin', 'kasir', 'co-owner'].includes(role) ? role : undefined,
+      adminDivision: nextDivision,
       createdBy: targetUser.role === 'owner' ? undefined : rootOwnerId,
       canCreate: can_create !== undefined ? can_create : undefined,
       canEdit: can_edit !== undefined ? can_edit : undefined,

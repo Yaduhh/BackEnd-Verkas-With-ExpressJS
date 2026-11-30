@@ -4,6 +4,8 @@ const Branch = require('../models/Branch');
 const LockedPeriod = require('../models/LockedPeriod');
 const { query } = require('../config/database');
 const { parseOrderExcelPreview, buildOrderExcelTemplate } = require('../services/cashierOrderExcelService');
+const { buildCashierReportExcelBuffer } = require('../services/cashierReportExportExcelService');
+const { buildCashierReportImageBuffer } = require('../services/cashierReportExportImageService');
 
 const REVIEWER_ROLES = new Set(['admin', 'owner', 'co-owner', 'master']);
 
@@ -11,6 +13,34 @@ function resolveBranchId(req) {
   const raw = req.query.branch_id || req.body?.branch_id || req.branchId || req.headers['x-branch-id'];
   const parsed = parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Enforce monthly period lock (all roles) and admin per-date lock (kasir role).
+ */
+async function ensurePeriodAndDateUnlocked(req, res, branchId, dateOnly, actionLabel = 'mengubah data') {
+  const [yStr, mStr] = dateOnly.split('-');
+  const isLocked = await LockedPeriod.isLocked(branchId, parseInt(mStr, 10), parseInt(yStr, 10));
+  if (isLocked) {
+    res.status(403).json({
+      success: false,
+      message: 'Pembukuan untuk periode tanggal ini sudah dikunci.'
+    });
+    return false;
+  }
+
+  if (String(req.user?.role || '').toLowerCase() === 'kasir') {
+    const dateLock = await CashierReport.isDateLocked(branchId, dateOnly);
+    if (dateLock.is_locked) {
+      res.status(403).json({
+        success: false,
+        message: `Laporan tanggal ini telah dikunci dan tidak dapat digunakan untuk ${actionLabel}.`
+      });
+      return false;
+    }
+  }
+
+  return true;
 }
 
 async function authorizePiutangItemAction(req, res, { mode = 'edit' } = {}) {
@@ -154,14 +184,8 @@ const cashierReportController = {
       }
 
       const dateOnly = String(reportDate).slice(0, 10);
-      const [yStr, mStr] = dateOnly.split('-');
-      const isLocked = await LockedPeriod.isLocked(branchId, parseInt(mStr, 10), parseInt(yStr, 10));
-      if (isLocked) {
-        return res.status(403).json({
-          success: false,
-          message: 'Pembukuan untuk periode tanggal ini sudah dikunci.'
-        });
-      }
+      const canModify = await ensurePeriodAndDateUnlocked(req, res, branchId, dateOnly, 'melakukan perubahan');
+      if (!canModify) return;
 
       const savedSnapshot = await CashierReport.saveDailyReport({
         branchId,
@@ -214,14 +238,8 @@ const cashierReportController = {
       }
 
       const dateOnly = String(reportDate).slice(0, 10);
-      const [yStr, mStr] = dateOnly.split('-');
-      const isLocked = await LockedPeriod.isLocked(branchId, parseInt(mStr, 10), parseInt(yStr, 10));
-      if (isLocked) {
-        return res.status(403).json({
-          success: false,
-          message: 'Pembukuan untuk periode tanggal ini sudah dikunci.'
-        });
-      }
+      const canModify = await ensurePeriodAndDateUnlocked(req, res, branchId, dateOnly, 'melakukan perubahan');
+      if (!canModify) return;
 
       const branch = await Branch.findById(branchId);
       if (!branch) {
@@ -490,10 +508,10 @@ const cashierReportController = {
         return res.status(400).json({ success: false, message: 'Branch ID wajib dipilih.' });
       }
 
-      if (!REVIEWER_ROLES.has(req.user.role)) {
+      if (!REVIEWER_ROLES.has(req.user.role) && req.user.role !== 'kasir') {
         return res.status(403).json({
           success: false,
-          message: 'Hanya Admin, Co-Owner, atau Owner yang dapat menambahkan catatan review.'
+          message: 'Anda tidak memiliki izin mengirim pesan catatan laporan.'
         });
       }
 
@@ -504,15 +522,22 @@ const cashierReportController = {
 
       const reportId = parseInt(req.params.reportId, 10);
       const content = String(req.body.content || '').trim();
-      if (!reportId || !content) {
-        return res.status(400).json({ success: false, message: 'Isi catatan wajib diisi.' });
+      const attachments = Array.isArray(req.body.attachments)
+        ? req.body.attachments.map((u) => String(u || '').trim()).filter(Boolean)
+        : [];
+      if (!reportId || (!content && attachments.length === 0)) {
+        return res.status(400).json({ success: false, message: 'Isi pesan atau lampiran wajib diisi.' });
       }
+
+      const requestedType = req.body.note_type || 'info';
+      const noteType = req.user.role === 'kasir' ? 'info' : requestedType;
 
       const note = await CashierReport.addNote({
         reportId,
         branchId,
-        noteType: req.body.note_type || 'info',
+        noteType,
         content,
+        attachments,
         user: req.user
       });
 
@@ -1054,7 +1079,9 @@ const cashierReportController = {
       }
 
       const asOfDate = req.query.as_of_date ? String(req.query.as_of_date).trim() : null;
-      const data = await CashierReport.getDepositBalance({ branchId, asOfDate });
+      const month = req.query.month ? parseInt(String(req.query.month), 10) : null;
+      const year = req.query.year ? parseInt(String(req.query.year), 10) : null;
+      const data = await CashierReport.getDepositBalance({ branchId, asOfDate, month, year });
       return res.json({ success: true, data });
     } catch (error) {
       if (error.statusCode) {
@@ -1176,6 +1203,172 @@ const cashierReportController = {
       res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
       return res.send(Buffer.from(buffer));
+    } catch (error) {
+      if (error.statusCode) {
+        return res.status(error.statusCode).json({ success: false, message: error.message });
+      }
+      next(error);
+    }
+  },
+
+  // GET /api/cashier-reports/export-excel?date=YYYY-MM-DD&scope=daily|monthly&branch_id=...
+  exportExcel: async (req, res, next) => {
+    try {
+      const branchId = resolveBranchId(req);
+      if (!branchId) {
+        return res.status(400).json({ success: false, message: 'Branch ID wajib dipilih.' });
+      }
+
+      const hasAccess = await Branch.userHasAccess(req.userId, branchId, req.user.role);
+      if (!hasAccess) {
+        return res.status(403).json({ success: false, message: 'Anda tidak memiliki akses ke cabang ini.' });
+      }
+
+      const dateParam = String(req.query.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+        return res.status(400).json({ success: false, message: 'Format tanggal tidak valid (YYYY-MM-DD).' });
+      }
+
+      const scope = String(req.query.scope || 'daily').toLowerCase() === 'monthly' ? 'monthly' : 'daily';
+      const branch = await Branch.findById(branchId);
+      const branchName = branch?.name || `Cabang ${branchId}`;
+      const safeSlug = String(branchName).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'outlet';
+
+      let dailyReports = [];
+      let label = dateParam;
+
+      if (scope === 'monthly') {
+        const [yStr, mStr] = dateParam.split('-');
+        const year = parseInt(yStr, 10);
+        const month = parseInt(mStr, 10);
+        label = `${yStr}-${mStr}`;
+        const monthlyRows = await CashierReport.listByMonth({ branchId, month, year });
+        const dates = Array.from(
+          new Set(
+            (monthlyRows || [])
+              .map((r) => (r.report_date ? String(r.report_date).slice(0, 10) : ''))
+              .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+          )
+        ).sort((a, b) => a.localeCompare(b));
+
+        if (dates.length === 0) {
+          dates.push(dateParam);
+        }
+
+        dailyReports = await Promise.all(
+          dates.map((d) => CashierReport.getDailyReport(branchId, d))
+        );
+      } else {
+        const single = await CashierReport.getDailyReport(branchId, dateParam);
+        dailyReports = [single];
+      }
+
+      const buffer = await buildCashierReportExcelBuffer({
+        dailyReports,
+        branchName,
+        scope,
+        label
+      });
+
+      const fileName = `laporan-kasir-${safeSlug}-${label}.xlsx`;
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      return res.send(buffer);
+    } catch (error) {
+      if (error.statusCode) {
+        return res.status(error.statusCode).json({ success: false, message: error.message });
+      }
+      next(error);
+    }
+  },
+
+  exportImage: async (req, res, next) => {
+    try {
+      const branchId = resolveBranchId(req);
+      if (!branchId) {
+        return res.status(400).json({ success: false, message: 'Branch ID wajib dipilih.' });
+      }
+
+      const hasAccess = await Branch.userHasAccess(req.userId, branchId, req.user.role);
+      if (!hasAccess) {
+        return res.status(403).json({ success: false, message: 'Anda tidak memiliki akses ke cabang ini.' });
+      }
+
+      const dateParam = String(req.query.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+        return res.status(400).json({ success: false, message: 'Format tanggal tidak valid (YYYY-MM-DD).' });
+      }
+
+      const branch = await Branch.findById(branchId);
+      const branchName = branch?.name || `Cabang ${branchId}`;
+      const safeSlug = String(branchName).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'outlet';
+
+      const dailyReport = await CashierReport.getDailyReport(branchId, dateParam);
+      const buffer = await buildCashierReportImageBuffer({
+        dailyReport,
+        branchName,
+        dateParam
+      });
+
+      const fileName = `laporan-kasir-${safeSlug}-${dateParam}.jpg`;
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      return res.send(buffer);
+    } catch (error) {
+      if (error.statusCode) {
+        return res.status(error.statusCode).json({ success: false, message: error.message });
+      }
+      next(error);
+    }
+  },
+
+  // PUT /api/cashier-reports/lock
+  toggleDateLock: async (req, res, next) => {
+    try {
+      if (!REVIEWER_ROLES.has(req.user.role)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Hanya Admin / Owner / Co-Owner yang dapat mengunci atau membuka kunci laporan kasir.'
+        });
+      }
+
+      if (req.user.role === 'admin' && req.user.can_edit === false) {
+        return res.status(403).json({
+          success: false,
+          message: 'Akses Ditolak: Akun Admin Anda tidak memiliki izin mengunci/membuka laporan kasir.'
+        });
+      }
+
+      const branchId = resolveBranchId(req);
+      if (!branchId) {
+        return res.status(400).json({ success: false, message: 'Branch ID wajib dipilih.' });
+      }
+
+      const hasAccess = await Branch.userHasAccess(req.userId, branchId, req.user.role);
+      if (!hasAccess) {
+        return res.status(403).json({ success: false, message: 'Anda tidak memiliki akses ke cabang ini.' });
+      }
+
+      const { report_date: reportDate, is_locked: isLocked } = req.body || {};
+      const dateOnly = reportDate ? String(reportDate).slice(0, 10) : '';
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateOnly)) {
+        return res.status(400).json({ success: false, message: 'Format tanggal laporan tidak valid (YYYY-MM-DD).' });
+      }
+
+      const data = await CashierReport.toggleDateLock({
+        branchId,
+        reportDate: dateOnly,
+        isLocked: Boolean(isLocked),
+        user: req.user
+      });
+
+      return res.json({
+        success: true,
+        message: Boolean(isLocked)
+          ? `Laporan tanggal ${dateOnly} dikunci. Kasir tidak dapat mengubah data pada tanggal ini.`
+          : `Kunci laporan tanggal ${dateOnly} dibuka.`,
+        data
+      });
     } catch (error) {
       if (error.statusCode) {
         return res.status(error.statusCode).json({ success: false, message: error.message });
