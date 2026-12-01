@@ -120,6 +120,11 @@ function buildGroupedOmzetEntries(omzetItems = [], paymentMethods = []) {
     return true;
   });
 
+  const getItemSortOrder = (item) =>
+    item?.payment_method_id
+      ? (pmById.get(Number(item.payment_method_id))?.sort_order ?? 999999)
+      : 999999;
+
   const entries = [
     ...singles.map((item) => ({ kind: 'single', item })),
     ...Array.from(childrenByParent.entries()).map(([pid, children]) => ({
@@ -128,16 +133,28 @@ function buildGroupedOmzetEntries(omzetItems = [], paymentMethods = []) {
       parentName: pmById.get(pid)?.name || 'Admin Pesanan',
       isTaxable: Boolean(pmById.get(pid)?.is_taxable),
       notes: parentRowNotes.get(pid) || '-',
-      children
+      children: children.slice().sort((a, b) => {
+        const orderA = getItemSortOrder(a);
+        const orderB = getItemSortOrder(b);
+        if (orderA !== orderB) return orderA - orderB;
+        return String(a.channel_name || '').localeCompare(String(b.channel_name || ''), 'id');
+      })
     }))
   ];
 
+  const getEntrySortOrder = (entry) => {
+    if (entry.kind === 'group') {
+      const childOrders = entry.children.map((c) => getItemSortOrder(c));
+      const minChildOrder = childOrders.length > 0 ? Math.min(...childOrders) : 999999;
+      return minChildOrder < 999999 ? minChildOrder : (pmById.get(entry.parentId)?.sort_order ?? 999999);
+    }
+    return getItemSortOrder(entry.item);
+  };
+
   entries.sort((a, b) => {
-    const taxA =
-      a.kind === 'group' ? a.isTaxable || a.children.some((c) => c.is_taxable) : Boolean(a.item.is_taxable);
-    const taxB =
-      b.kind === 'group' ? b.isTaxable || b.children.some((c) => c.is_taxable) : Boolean(b.item.is_taxable);
-    if (taxA !== taxB) return taxA ? -1 : 1;
+    const orderA = getEntrySortOrder(a);
+    const orderB = getEntrySortOrder(b);
+    if (orderA !== orderB) return orderA - orderB;
     const nameA = a.kind === 'group' ? a.parentName : String(a.item.channel_name || '');
     const nameB = b.kind === 'group' ? b.parentName : String(b.item.channel_name || '');
     return nameA.localeCompare(nameB, 'id');

@@ -1,6 +1,7 @@
 const Branch = require('../../models/Branch');
 const BranchReport = require('../../models/BranchReport');
 const BranchReportLog = require('../../models/BranchReportLog');
+const BagiHasilTemplate = require('../../models/BagiHasilTemplate');
 const Category = require('../../models/Category');
 const Transaction = require('../../models/Transaction');
 const User = require('../../models/User');
@@ -31,6 +32,33 @@ const normalizeBagiHasilArray = (arr) =>
         }))
     );
 
+const parseTemplateNumber = (val) => {
+    if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+    if (val === null || val === undefined) return 0;
+    const str = String(val).trim();
+    if (!str) return 0;
+    if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(str)) {
+        const num = parseFloat(str.replace(/\./g, '').replace(/,/g, '.'));
+        return Number.isFinite(num) ? num : 0;
+    }
+    const num = parseFloat(str.replace(/,/g, '.'));
+    return Number.isFinite(num) ? num : 0;
+};
+
+const normalizeBagiHasilTemplateSignature = (arr) =>
+    JSON.stringify(
+        (Array.isArray(arr) ? arr : []).map(item => ({
+            title: String(item?.title || item?.name || '').trim(),
+            percentage: Math.round(parseTemplateNumber(item?.percentage) * 1000) / 1000,
+            subItems: (Array.isArray(item?.subItems) ? item.subItems : []).map(sub => ({
+                title: String(sub?.title || sub?.name || '').trim(),
+                percentage: Math.round(parseTemplateNumber(sub?.percentage) * 1000) / 1000,
+                subsidi: Math.round(parseTemplateNumber(sub?.subsidi) * 100) / 100,
+                is_active: sub?.is_active !== false,
+            })),
+        }))
+    );
+
 const fetchBagiHasilApprovalContext = async (branchId, month, year, fallbackUserId) => {
     await User.ensurePermissionColumns();
     const branchObj = await Branch.findById(branchId);
@@ -43,12 +71,14 @@ const fetchBagiHasilApprovalContext = async (branchId, month, year, fallbackUser
         approver_1_name: null,
         approver_2_user_id: null,
         approver_2_name: null,
+        require_approval: true,
     };
 
     try {
         const approverRows = await query(
             `SELECT s.approver_1_user_id, u1.name as approver_1_name, u1.email as approver_1_email,
-                    s.approver_2_user_id, u2.name as approver_2_name, u2.email as approver_2_email
+                    s.approver_2_user_id, u2.name as approver_2_name, u2.email as approver_2_email,
+                    s.require_approval
              FROM bagi_hasil_approval_settings s
              LEFT JOIN users u1 ON s.approver_1_user_id = u1.id
              LEFT JOIN users u2 ON s.approver_2_user_id = u2.id
@@ -62,6 +92,10 @@ const fetchBagiHasilApprovalContext = async (branchId, month, year, fallbackUser
                 approver_1_name: row.approver_1_name || row.approver_1_email || null,
                 approver_2_user_id: row.approver_2_user_id || null,
                 approver_2_name: row.approver_2_name || row.approver_2_email || null,
+                require_approval:
+                    row.require_approval === undefined || row.require_approval === null
+                        ? true
+                        : Boolean(row.require_approval),
             };
         }
     } catch (e) {
@@ -739,8 +773,32 @@ const updateReport = async (req, res, next) => {
             bagi_hasil !== undefined &&
             normalizeBagiHasilArray(bagi_hasil) !== normalizeBagiHasilArray(oldReport?.bagi_hasil || []);
 
+        const { bagiHasilApprovers } = await fetchBagiHasilApprovalContext(
+            parseInt(branchId),
+            month,
+            year,
+            req.userId
+        );
+        const isApprovalEnabled = bagiHasilApprovers.require_approval !== false;
+
+        let isExactExistingTemplate = false;
+        if (isBagiHasilChanged && Array.isArray(bagi_hasil) && bagi_hasil.length > 0) {
+            try {
+                const branchTemplates = await BagiHasilTemplate.findByBranchId(parseInt(branchId));
+                const incomingSignature = normalizeBagiHasilTemplateSignature(bagi_hasil);
+                isExactExistingTemplate = branchTemplates.some(
+                    tpl => normalizeBagiHasilTemplateSignature(tpl.template_data) === incomingSignature
+                );
+            } catch (tplErr) {
+                console.warn('Error checking bagi_hasil template match:', tplErr.message);
+            }
+        }
+
         const requiresTwoTierBagiHasilApproval =
-            req.user?.role === 'co-owner' && isBagiHasilChanged;
+            isApprovalEnabled &&
+            req.user?.role === 'co-owner' &&
+            isBagiHasilChanged &&
+            !isExactExistingTemplate;
 
         const bodyForLog = requiresTwoTierBagiHasilApproval
             ? { ...req.body, bagi_hasil: oldReport?.bagi_hasil || [] }
@@ -761,14 +819,23 @@ const updateReport = async (req, res, next) => {
             return res.status(404).json({ success: false, message: 'Laporan tidak ditemukan, fetch dulu' });
         }
 
-        if (requiresTwoTierBagiHasilApproval) {
-            const { bagiHasilApprovers } = await fetchBagiHasilApprovalContext(
-                parseInt(branchId),
-                month,
-                year,
-                req.userId
-            );
+        if (isBagiHasilChanged && !requiresTwoTierBagiHasilApproval) {
+            // If Bagi Hasil was updated directly (owner, approval disabled, or exact template applied),
+            // supersede any stale pending approval requests for this period.
+            try {
+                await query(
+                    `UPDATE bagi_hasil_requests
+                     SET status = 'superseded'
+                     WHERE branch_id = ? AND month = ? AND year = ?
+                       AND status IN ('pending_level_1', 'pending_level_2')`,
+                    [branchId, month, year]
+                );
+            } catch (supErr) {
+                console.warn('Error superseding stale bagi_hasil_requests:', supErr.message);
+            }
+        }
 
+        if (requiresTwoTierBagiHasilApproval) {
             // Supersede any existing pending request for this branch/period
             await query(
                 `UPDATE bagi_hasil_requests

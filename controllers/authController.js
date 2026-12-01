@@ -280,16 +280,23 @@ const getAdmins = async (req, res, next) => {
       User.findTeamEcosystemUsers(targetOwnerId)
     ]);
 
-    let bagiHasilApprovers = { approver_1_user_id: null, approver_2_user_id: null };
+    let bagiHasilApprovers = {
+      approver_1_user_id: null,
+      approver_2_user_id: null,
+      require_approval: true
+    };
     try {
+      await User.ensurePermissionColumns();
       const approverRows = await query(
-        'SELECT approver_1_user_id, approver_2_user_id FROM bagi_hasil_approval_settings WHERE owner_id = ?',
+        'SELECT approver_1_user_id, approver_2_user_id, require_approval FROM bagi_hasil_approval_settings WHERE owner_id = ?',
         [targetOwnerId]
       );
       if (approverRows.length > 0) {
+        const reqApp = approverRows[0].require_approval;
         bagiHasilApprovers = {
           approver_1_user_id: approverRows[0].approver_1_user_id || null,
           approver_2_user_id: approverRows[0].approver_2_user_id || null,
+          require_approval: reqApp === undefined || reqApp === null ? true : Boolean(reqApp),
         };
       }
     } catch (e) {
@@ -513,37 +520,54 @@ const updateUserAccess = async (req, res, next) => {
   }
 };
 
-// Update 2-Tier Bagi Hasil Approvers (Owner and Co-Owner)
+// Update 2-Tier Bagi Hasil Approvers & Toggle (Owner only)
 const updateBagiHasilApprovers = async (req, res, next) => {
   try {
-    if (req.user.role !== 'owner' && req.user.role !== 'co-owner') {
+    if (req.user.role !== 'owner') {
       return res.status(403).json({
         success: false,
-        message: 'Hanya Owner dan Co-Owner yang dapat mengatur Approver 2 Tingkat untuk Bagi Hasil.'
+        message: 'Hanya Owner utama yang dapat mengatur perizinan perubahan Bagi Hasil.'
       });
     }
 
     const rootOwnerId = await User.resolveEcosystemOwnerId(req.userId);
-    const { approver_1_user_id, approver_2_user_id } = req.body;
-
-    const app1 = approver_1_user_id ? parseInt(approver_1_user_id) : null;
-    const app2 = approver_2_user_id ? parseInt(approver_2_user_id) : null;
+    const { approver_1_user_id, approver_2_user_id, require_approval } = req.body;
 
     await User.ensurePermissionColumns();
+    const existingRows = await query(
+      'SELECT approver_1_user_id, approver_2_user_id, require_approval FROM bagi_hasil_approval_settings WHERE owner_id = ?',
+      [rootOwnerId]
+    );
+    const existing = existingRows[0] || {};
+
+    const app1 = approver_1_user_id !== undefined
+      ? (approver_1_user_id ? parseInt(approver_1_user_id) : null)
+      : (existing.approver_1_user_id || null);
+    const app2 = approver_2_user_id !== undefined
+      ? (approver_2_user_id ? parseInt(approver_2_user_id) : null)
+      : (existing.approver_2_user_id || null);
+    const reqApprovalBool = require_approval !== undefined
+      ? Boolean(require_approval)
+      : (existing.require_approval === undefined || existing.require_approval === null ? true : Boolean(existing.require_approval));
+
     await query(
-      `INSERT INTO bagi_hasil_approval_settings (owner_id, approver_1_user_id, approver_2_user_id)
-       VALUES (?, ?, ?)
-       ON DUPLICATE KEY UPDATE approver_1_user_id = VALUES(approver_1_user_id), approver_2_user_id = VALUES(approver_2_user_id)`,
-      [rootOwnerId, app1, app2]
+      `INSERT INTO bagi_hasil_approval_settings (owner_id, approver_1_user_id, approver_2_user_id, require_approval)
+       VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         approver_1_user_id = VALUES(approver_1_user_id),
+         approver_2_user_id = VALUES(approver_2_user_id),
+         require_approval = VALUES(require_approval)`,
+      [rootOwnerId, app1, app2, reqApprovalBool ? 1 : 0]
     );
 
     res.json({
       success: true,
-      message: 'Pengaturan Approver 2 Tingkat Bagi Hasil berhasil disimpan',
+      message: 'Pengaturan Approval Bagi Hasil berhasil disimpan',
       data: {
         bagi_hasil_approvers: {
           approver_1_user_id: app1,
-          approver_2_user_id: app2
+          approver_2_user_id: app2,
+          require_approval: reqApprovalBool
         }
       }
     });

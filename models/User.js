@@ -45,11 +45,20 @@ class User {
             owner_id INT PRIMARY KEY,
             approver_1_user_id INT NULL,
             approver_2_user_id INT NULL,
+            require_approval TINYINT(1) NOT NULL DEFAULT 1,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
           )
         `);
       } catch (err) {
         console.warn('Warning ensuring bagi_hasil_approval_settings table:', err.message);
+      }
+
+      try {
+        await query(
+          'ALTER TABLE bagi_hasil_approval_settings ADD COLUMN require_approval TINYINT(1) NOT NULL DEFAULT 1 AFTER approver_2_user_id'
+        );
+      } catch (err) {
+        // Ignore ER_DUP_FIELDNAME if column already exists
       }
 
       try {

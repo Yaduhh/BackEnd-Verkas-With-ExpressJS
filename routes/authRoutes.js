@@ -37,7 +37,7 @@ router.post('/logout', authenticate, logout);
 router.get('/me', authenticate, getMe);
 router.get('/admins', authenticate, authorize('owner', 'co-owner'), getAdmins);
 router.put('/admins/:id/access', authenticate, authorize('owner', 'co-owner'), updateUserAccess);
-router.put('/bagi-hasil-approvers', authenticate, authorize('owner', 'co-owner'), updateBagiHasilApprovers);
+router.put('/bagi-hasil-approvers', authenticate, authorize('owner'), updateBagiHasilApprovers);
 router.delete('/admins/:id', authenticate, authorize('owner', 'co-owner'), deleteAdmin);
 router.post('/admins/:id/reset-password', authenticate, authorize('owner', 'co-owner'), resetAdminPassword);
 router.post('/change-password', authenticate, changePassword);
