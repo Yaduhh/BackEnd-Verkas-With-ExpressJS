@@ -303,6 +303,37 @@ class MitraPiutang {
     );
     return await this.findById(id, branchId);
   }
+
+  // Total cash repayments collected in [startDate, endDate] for prior-period debts (transactions + initial_balance cut-off)
+  static async getPreviousPeriodRepayments({ branchId, startDate, endDate }) {
+    const rows = await query(
+      `SELECT COALESCE(SUM(tr.amount), 0) as total
+       FROM transaction_repayments tr
+       LEFT JOIN transactions t ON tr.transaction_id = t.id
+       LEFT JOIN mitra_piutang mp ON tr.mitra_piutang_id = mp.id
+       WHERE DATE(tr.payment_date) BETWEEN ? AND ?
+         AND tr.deleted_at IS NULL
+         AND (tr.is_writeoff = 0 OR tr.is_writeoff IS NULL)
+         AND (
+           (
+             tr.transaction_id IS NOT NULL
+             AND DATE(t.transaction_date) < ?
+             AND t.branch_id = ?
+             AND t.status_deleted = false
+             AND (t.is_draft = false OR t.is_draft IS NULL)
+           )
+           OR (
+             tr.transaction_id IS NULL
+             AND tr.mitra_piutang_id IS NOT NULL
+             AND mp.branch_id = ?
+             AND mp.deleted_at IS NULL
+             AND (mp.initial_balance_date IS NULL OR DATE(mp.initial_balance_date) < ?)
+           )
+         )`,
+      [startDate, endDate, startDate, branchId, branchId, startDate]
+    );
+    return parseFloat(rows[0]?.total) || 0;
+  }
 }
 
 module.exports = MitraPiutang;

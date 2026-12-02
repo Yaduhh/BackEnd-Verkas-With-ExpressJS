@@ -3,6 +3,7 @@ const Branch = require('../../models/Branch');
 const BranchReport = require('../../models/BranchReport');
 const BranchReportLog = require('../../models/BranchReportLog');
 const GroupReport = require('../../models/GroupReport');
+const MitraPiutang = require('../../models/MitraPiutang');
 const { query } = require('../../config/database');
 const { computeBranchSystemSalesChannels } = require('../../utils/salesChannelHelper');
 const {
@@ -65,21 +66,11 @@ const fetchBranchGroupIncome = async ({ branchId, startDate, endDate }) => {
                AND t.is_umum = true`,
             [branchId, startDate, endDate, startDate]
         ),
-        query(
-            `SELECT SUM(tr.amount) as total
-             FROM transaction_repayments tr
-             JOIN transactions t ON tr.transaction_id = t.id
-             WHERE tr.payment_date BETWEEN ? AND ?
-               AND tr.deleted_at IS NULL
-               AND t.transaction_date < ?
-               AND t.branch_id = ?
-               AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL)`,
-            [startDate, endDate, startDate, branchId]
-        )
+        MitraPiutang.getPreviousPeriodRepayments({ branchId, startDate, endDate })
     ]);
 
     const pastIncomeRefunds = parseFloat(pastIncomeRefundsResult[0]?.total_past_refunds || 0);
-    const branchPelunasan = parseFloat(debtRepaymentResult[0]?.total) || 0;
+    const branchPelunasan = Number(debtRepaymentResult) || 0;
 
     const categoryMap = {};
     let hasOmzetRow = false;

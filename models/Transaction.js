@@ -2203,13 +2203,13 @@ class Transaction {
            FROM transaction_repayments tr
            LEFT JOIN transactions t ON tr.transaction_id = t.id
            LEFT JOIN mitra_piutang mp ON tr.mitra_piutang_id = mp.id
-           WHERE tr.payment_date BETWEEN ? AND ?
+           WHERE DATE(tr.payment_date) BETWEEN ? AND ?
              AND tr.deleted_at IS NULL
              AND (tr.is_writeoff = 0 OR tr.is_writeoff IS NULL)
              AND (
                (
                  tr.transaction_id IS NOT NULL
-                 AND t.transaction_date < ?
+                 AND DATE(t.transaction_date) < ?
                  AND t.branch_id = ?
                  AND t.status_deleted = false
                  AND (t.is_draft = false OR t.is_draft IS NULL)
@@ -2219,7 +2219,7 @@ class Transaction {
                  AND tr.mitra_piutang_id IS NOT NULL
                  AND mp.branch_id = ?
                  AND mp.deleted_at IS NULL
-                 AND (mp.initial_balance_date IS NULL OR mp.initial_balance_date < ?)
+                 AND (mp.initial_balance_date IS NULL OR DATE(mp.initial_balance_date) < ?)
                )
              )`,
           [startDateOnly, endDateOnly, startDateOnly, branchId, branchId, startDateOnly]

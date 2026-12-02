@@ -3,6 +3,7 @@ const BranchReport = require('../../models/BranchReport');
 const BranchReportLog = require('../../models/BranchReportLog');
 const BagiHasilTemplate = require('../../models/BagiHasilTemplate');
 const Category = require('../../models/Category');
+const MitraPiutang = require('../../models/MitraPiutang');
 const Transaction = require('../../models/Transaction');
 const User = require('../../models/User');
 const { query } = require('../../config/database');
@@ -463,19 +464,12 @@ const getReport = async (req, res, next) => {
 
         const systemPengeluaran = folderPengeluaran + totalPiutangMitra;
 
-        // 4. Pelunasan Piutang Bulan Lalu
-        const debtRepaymentResult = await query(
-            `SELECT SUM(tr.amount) as total
-             FROM transaction_repayments tr
-             JOIN transactions t ON tr.transaction_id = t.id
-             WHERE tr.payment_date BETWEEN ? AND ?
-               AND tr.deleted_at IS NULL
-               AND t.transaction_date < ?
-               AND t.branch_id = ?
-               AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL)`,
-            [startDate, endDate, startDate, branchId]
-        );
-        const pelunasanPiutangBulanLalu = parseFloat(debtRepaymentResult[0].total) || 0;
+        // 4. Pelunasan Piutang Bulan Lalu (termasuk Saldo Awal Cut-Off)
+        const pelunasanPiutangBulanLalu = await MitraPiutang.getPreviousPeriodRepayments({
+            branchId,
+            startDate,
+            endDate
+        });
 
         // 5. Pendapatan Breakdown (By Category) 
         // SYNC WITH ADD/EDIT: Include PB1 and filter is_umum = true
@@ -1175,11 +1169,11 @@ const getSingleBranchReportExportData = async (branchId, month, year, workingDay
         const totalPiutangMitra = parseFloat(mitraPiutangResult[0].total_piutang) || 0;
         const systemPengeluaran = folderPengeluaran + totalPiutangMitra;
 
-        const debtRepaymentResult = await query(
-            `SELECT SUM(tr.amount) as total FROM transaction_repayments tr JOIN transactions t ON tr.transaction_id = t.id WHERE tr.payment_date BETWEEN ? AND ? AND tr.deleted_at IS NULL AND t.transaction_date < ? AND t.branch_id = ? AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL)`,
-            [startDate, endDate, startDate, branchId]
-        );
-        const pelunasanPiutangBulanLalu = parseFloat(debtRepaymentResult[0].total) || 0;
+        const pelunasanPiutangBulanLalu = await MitraPiutang.getPreviousPeriodRepayments({
+            branchId,
+            startDate,
+            endDate
+        });
 
         const incomeBreakdownRaw = await query(
             `SELECT 
