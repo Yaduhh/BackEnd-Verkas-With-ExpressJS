@@ -1398,16 +1398,21 @@ class Transaction {
           let updatedRemainingDebt = 0;
 
           for (const detail of mitraDetails) {
-            // Recalculate based on actual repayments for this (possibly new) partner
+            // Recalculate based on actual cash repayments vs non-cash write-offs for this (possibly new) partner
             const [repaymentSumRows] = await conn.execute(
-              `SELECT SUM(amount) as total_repayment FROM transaction_repayments WHERE transaction_id = ? AND mitra_piutang_id = ? AND deleted_at IS NULL`,
+              `SELECT
+                 COALESCE(SUM(CASE WHEN COALESCE(is_writeoff, 0) = 0 THEN amount ELSE 0 END), 0) as cash_repayment,
+                 COALESCE(SUM(CASE WHEN COALESCE(is_writeoff, 0) = 1 THEN amount ELSE 0 END), 0) as writeoff_repayment
+               FROM transaction_repayments
+               WHERE transaction_id = ? AND mitra_piutang_id = ? AND deleted_at IS NULL`,
               [id, detail.mitra_piutang_id]
             );
-            const totalRepayment = parseFloat(repaymentSumRows[0].total_repayment || 0);
+            const cashRepayment = parseFloat(repaymentSumRows[0].cash_repayment || 0);
+            const writeoffRepayment = parseFloat(repaymentSumRows[0].writeoff_repayment || 0);
 
-            // The paid amount must be at least the sum of repayments already made
-            const paid = Math.max(detail.paid_amount || 0, totalRepayment);
-            const remaining = Math.max(0, detail.amount - paid);
+            // paid_amount tracks actual cash paid only; remaining_debt deducts both cash paid and non-cash write-offs
+            const paid = Math.max(detail.paid_amount || 0, cashRepayment);
+            const remaining = Math.max(0, detail.amount - paid - writeoffRepayment);
 
             updatedPaidAmount += paid;
             updatedRemainingDebt += remaining;
@@ -2366,7 +2371,7 @@ class Transaction {
                 SELECT SUM(tr.amount)
                 FROM transaction_repayments tr
                 WHERE tr.transaction_id = t.id
-                  AND tr.payment_date > ?
+                  AND (tr.payment_date > ? OR COALESCE(tr.is_writeoff, 0) = 1)
                   AND tr.deleted_at IS NULL
               ), 0)), 0)
               FROM transactions t
@@ -2380,7 +2385,7 @@ class Transaction {
                 FROM transaction_repayments tr
                 WHERE tr.transaction_id = t.id
                   AND (tr.transaction_mitra_detail_id = tmd.id OR (tr.transaction_mitra_detail_id IS NULL AND tr.mitra_piutang_id = mp.id))
-                  AND tr.payment_date > ?
+                  AND (tr.payment_date > ? OR COALESCE(tr.is_writeoff, 0) = 1)
                   AND tr.deleted_at IS NULL
               ), 0)), 0)
               FROM transaction_mitra_details tmd

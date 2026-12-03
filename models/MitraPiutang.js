@@ -334,6 +334,94 @@ class MitraPiutang {
     );
     return parseFloat(rows[0]?.total) || 0;
   }
+
+  /**
+   * Period breakdown of Piutang & Write-offs (Pemutihan / Refund Penjualan):
+   * - activePiutang: unpaid remaining debt from transactions in [startDate, endDate] as of endDate
+   * - samePeriodWriteoff: write-offs on transactions created in [startDate, endDate] with payment_date <= endDate
+   *   (kept as deduction from profit/saldo so write-offs never inflate cash balance)
+   * - periodPemutihan: all non-cash write-offs recorded with payment_date in [startDate, endDate]
+   * - totalDeduction: activePiutang + samePeriodWriteoff
+   */
+  static async getPeriodPiutangBreakdown({ branchId, startDate, endDate }) {
+    const startDt = startDate.includes(':') ? startDate : `${startDate} 00:00:00`;
+    const endDt = endDate.includes(':') ? endDate : `${endDate} 23:59:59`;
+    const startOnly = startDate.split(' ')[0].split('T')[0];
+    const endOnly = endDate.split(' ')[0].split('T')[0];
+
+    const [activeRows, samePeriodWoRows, periodWoRows] = await Promise.all([
+      query(
+        `SELECT (
+          SELECT COALESCE(SUM(t.remaining_debt + COALESCE((
+            SELECT SUM(tr.amount)
+            FROM transaction_repayments tr
+            WHERE tr.transaction_id = t.id
+              AND tr.payment_date > ?
+              AND tr.deleted_at IS NULL
+          ), 0)), 0)
+          FROM transactions t
+          JOIN mitra_piutang mp ON t.mitra_piutang_id = mp.id
+          WHERE mp.branch_id = ? AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL) AND mp.deleted_at IS NULL
+            AND t.transaction_date BETWEEN ? AND ?
+            AND NOT EXISTS (SELECT 1 FROM transaction_mitra_details WHERE transaction_id = t.id)
+        ) + (
+          SELECT COALESCE(SUM(tmd.remaining_debt + COALESCE((
+            SELECT SUM(tr.amount)
+            FROM transaction_repayments tr
+            WHERE tr.transaction_id = t.id
+              AND (tr.transaction_mitra_detail_id = tmd.id OR (tr.transaction_mitra_detail_id IS NULL AND tr.mitra_piutang_id = mp.id))
+              AND tr.payment_date > ?
+              AND tr.deleted_at IS NULL
+          ), 0)), 0)
+          FROM transaction_mitra_details tmd
+          JOIN transactions t ON tmd.transaction_id = t.id
+          JOIN mitra_piutang mp ON tmd.mitra_piutang_id = mp.id
+          WHERE mp.branch_id = ? AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL) AND mp.deleted_at IS NULL
+            AND t.transaction_date BETWEEN ? AND ?
+        ) AS active_piutang`,
+        [endDt, branchId, startDt, endDt, endDt, branchId, startDt, endDt]
+      ),
+      query(
+        `SELECT COALESCE(SUM(tr.amount), 0) AS same_period_writeoff
+         FROM transaction_repayments tr
+         JOIN transactions t ON tr.transaction_id = t.id
+         JOIN mitra_piutang mp ON tr.mitra_piutang_id = mp.id
+         WHERE mp.branch_id = ?
+           AND mp.deleted_at IS NULL
+           AND t.status_deleted = false
+           AND (t.is_draft = false OR t.is_draft IS NULL)
+           AND t.transaction_date BETWEEN ? AND ?
+           AND tr.deleted_at IS NULL
+           AND COALESCE(tr.is_writeoff, 0) = 1
+           AND tr.payment_date <= ?`,
+        [branchId, startDt, endDt, endDt]
+      ),
+      query(
+        `SELECT COALESCE(SUM(tr.amount), 0) AS period_pemutihan
+         FROM transaction_repayments tr
+         JOIN mitra_piutang mp ON tr.mitra_piutang_id = mp.id
+         LEFT JOIN transactions t ON tr.transaction_id = t.id
+         WHERE mp.branch_id = ?
+           AND mp.deleted_at IS NULL
+           AND tr.deleted_at IS NULL
+           AND COALESCE(tr.is_writeoff, 0) = 1
+           AND (t.id IS NULL OR (t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL)))
+           AND DATE(tr.payment_date) BETWEEN ? AND ?`,
+        [branchId, startOnly, endOnly]
+      )
+    ]);
+
+    const activePiutang = parseFloat(activeRows[0]?.active_piutang) || 0;
+    const samePeriodWriteoff = parseFloat(samePeriodWoRows[0]?.same_period_writeoff) || 0;
+    const periodPemutihan = parseFloat(periodWoRows[0]?.period_pemutihan) || 0;
+
+    return {
+      activePiutang,
+      samePeriodWriteoff,
+      periodPemutihan,
+      totalDeduction: activePiutang + samePeriodWriteoff
+    };
+  }
 }
 
 module.exports = MitraPiutang;

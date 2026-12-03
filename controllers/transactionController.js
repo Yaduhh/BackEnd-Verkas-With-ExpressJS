@@ -1782,16 +1782,24 @@ const getSavingsSummary = async (req, res, next) => {
 };
 
 const createRepayment = async (req, res, next) => {
-  const { transaction: dbTransaction, query } = require('../config/database');
+  const { transaction: dbTransaction } = require('../config/database');
   try {
     const { id } = req.params; // ID Transaksi Piutang Induk
     const { mitra_piutang_id, transaction_mitra_detail_id, amount, date, note, lampiran, bank_account_id, is_writeoff } = req.body;
     const isWriteoff = is_writeoff === true || is_writeoff === 'true' || is_writeoff === 1 || is_writeoff === '1';
 
-    if (!mitra_piutang_id || !amount || !date) {
+    if (!mitra_piutang_id || amount === undefined || amount === null || !date) {
       return res.status(400).json({
         success: false,
         message: 'Mitra, nominal, dan tanggal wajib diisi'
+      });
+    }
+
+    const repaymentAmount = parseFloat(amount);
+    if (!Number.isFinite(repaymentAmount) || repaymentAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: isWriteoff ? 'Nominal pemutihan harus lebih dari 0' : 'Nominal pelunasan harus lebih dari 0'
       });
     }
 
@@ -1818,13 +1826,13 @@ const createRepayment = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Akses ditolak' });
     }
 
-    const repaymentAmount = parseFloat(amount);
-    const mitraId = parseInt(mitra_piutang_id);
+    const mitraId = parseInt(mitra_piutang_id, 10);
+    const tmdId = transaction_mitra_detail_id ? parseInt(transaction_mitra_detail_id, 10) : null;
 
-    // Get specific mitra detail
+    // Get specific mitra detail for metadata/validation
     let mitraDetail;
-    if (transaction_mitra_detail_id) {
-      mitraDetail = transaction.mitra_details.find(m => m.id === parseInt(transaction_mitra_detail_id));
+    if (tmdId) {
+      mitraDetail = transaction.mitra_details.find(m => m.id === tmdId);
     } else {
       mitraDetail = transaction.mitra_details.find(m => m.mitra_piutang_id === mitraId);
     }
@@ -1833,51 +1841,85 @@ const createRepayment = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Data mitra tidak ditemukan di transaksi ini' });
     }
 
-    if (repaymentAmount > mitraDetail.remaining_debt) {
-      return res.status(400).json({
-        success: false,
-        message: `Nominal pelunasan (${repaymentAmount}) melebihi sisa hutang mitra (${mitraDetail.remaining_debt})`
-      });
-    }
-
-    // Prepare total updates for audit trail
-    const newTotalPaid = parseFloat(transaction.paid_amount || 0) + repaymentAmount;
-    const newTotalRemaining = parseFloat(transaction.remaining_debt || 0) - repaymentAmount;
-
     // Handle lampiran - convert array to JSON string if needed
     let lampiranValue = null;
     if (lampiran) {
       lampiranValue = Array.isArray(lampiran) ? JSON.stringify(lampiran) : lampiran;
     }
 
-    // PROCESS REPAYMENT IN DB TRANSACTION
-    await dbTransaction(async (conn) => {
-      // 1. Update transaction_mitra_details
-      const newMitraPaid = parseFloat(mitraDetail.paid_amount) + repaymentAmount;
-      const newMitraRemaining = parseFloat(mitraDetail.remaining_debt) - repaymentAmount;
+    const paidDelta = isWriteoff ? 0 : repaymentAmount;
+    let auditOldPaid = parseFloat(transaction.paid_amount || 0);
+    let auditOldRemaining = parseFloat(transaction.remaining_debt || 0);
+    let newTotalPaid = auditOldPaid + paidDelta;
+    let newTotalRemaining = Math.max(0, auditOldRemaining - repaymentAmount);
 
-      if (transaction_mitra_detail_id) {
-        await conn.execute(
-          `UPDATE transaction_mitra_details 
-           SET paid_amount = ?, remaining_debt = ? 
-           WHERE id = ?`,
-          [newMitraPaid, newMitraRemaining, parseInt(transaction_mitra_detail_id)]
+    // PROCESS REPAYMENT IN DB TRANSACTION WITH ROW LOCKING
+    await dbTransaction(async (conn) => {
+      const [txRows] = await conn.execute(
+        `SELECT id, paid_amount, remaining_debt FROM transactions WHERE id = ? AND status_deleted = false FOR UPDATE`,
+        [id]
+      );
+      const lockedTx = txRows[0];
+      if (!lockedTx) {
+        const err = new Error('Transaksi tidak ditemukan');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      let lockedMitraRemaining = parseFloat(lockedTx.remaining_debt || 0);
+      let lockedTmdId = tmdId;
+
+      if (lockedTmdId) {
+        const [tmdRows] = await conn.execute(
+          `SELECT id, paid_amount, remaining_debt FROM transaction_mitra_details WHERE id = ? AND transaction_id = ? FOR UPDATE`,
+          [lockedTmdId, id]
         );
+        if (!tmdRows[0]) {
+          const err = new Error('Data mitra tidak ditemukan di transaksi ini');
+          err.statusCode = 404;
+          throw err;
+        }
+        lockedMitraRemaining = parseFloat(tmdRows[0].remaining_debt || 0);
       } else {
+        const [tmdRows] = await conn.execute(
+          `SELECT id, paid_amount, remaining_debt FROM transaction_mitra_details WHERE transaction_id = ? AND mitra_piutang_id = ? FOR UPDATE`,
+          [id, mitraId]
+        );
+        if (tmdRows[0]) {
+          lockedTmdId = tmdRows[0].id;
+          lockedMitraRemaining = parseFloat(tmdRows[0].remaining_debt || 0);
+        }
+      }
+
+      if (repaymentAmount > lockedMitraRemaining) {
+        const err = new Error(
+          `Nominal ${isWriteoff ? 'pemutihan' : 'pelunasan'} (${repaymentAmount}) melebihi sisa hutang mitra (${lockedMitraRemaining})`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      auditOldPaid = parseFloat(lockedTx.paid_amount || 0);
+      auditOldRemaining = parseFloat(lockedTx.remaining_debt || 0);
+      newTotalPaid = auditOldPaid + paidDelta;
+      newTotalRemaining = Math.max(0, auditOldRemaining - repaymentAmount);
+
+      // 1. Update transaction_mitra_details (write-off only reduces remaining_debt, does NOT inflate cash paid_amount)
+      if (lockedTmdId) {
         await conn.execute(
           `UPDATE transaction_mitra_details 
-           SET paid_amount = ?, remaining_debt = ? 
-           WHERE transaction_id = ? AND mitra_piutang_id = ?`,
-          [newMitraPaid, newMitraRemaining, id, mitraId]
+           SET paid_amount = paid_amount + ?, remaining_debt = GREATEST(0, remaining_debt - ?) 
+           WHERE id = ?`,
+          [paidDelta, repaymentAmount, lockedTmdId]
         );
       }
 
       // 2. Update main transactions record
       await conn.execute(
         `UPDATE transactions 
-         SET paid_amount = ?, remaining_debt = ? 
+         SET paid_amount = paid_amount + ?, remaining_debt = GREATEST(0, remaining_debt - ?) 
          WHERE id = ?`,
-        [newTotalPaid, newTotalRemaining, id]
+        [paidDelta, repaymentAmount, id]
       );
 
       // 3. Create automatic notification record in transactions ONLY for cash repayment (NOT write-offs)
@@ -1887,7 +1929,7 @@ const createRepayment = async (req, res, next) => {
         const [incomeResult] = await conn.execute(
           `INSERT INTO transactions (user_id, branch_id, type, amount, note, transaction_date, lampiran, is_umum, is_debt_payment, paid_amount, remaining_debt, status_deleted, category_id, bank_account_id)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, false, NULL, ?)`,
-          [req.userId, transaction.branch_id, 'income', repaymentAmount, repaymentNote, date, lampiranValue, true, repaymentAmount, bank_account_id ? parseInt(bank_account_id) : null]
+          [req.userId, transaction.branch_id, 'income', repaymentAmount, repaymentNote, date, lampiranValue, true, repaymentAmount, bank_account_id ? parseInt(bank_account_id, 10) : null]
         );
         incomeTransactionId = incomeResult.insertId;
       }
@@ -1896,7 +1938,7 @@ const createRepayment = async (req, res, next) => {
       await conn.execute(
         `INSERT INTO transaction_repayments (transaction_id, mitra_piutang_id, transaction_mitra_detail_id, user_id, amount, payment_date, note, lampiran, income_transaction_id, is_writeoff)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [id, mitraId, transaction_mitra_detail_id ? parseInt(transaction_mitra_detail_id) : null, req.userId, repaymentAmount, date, note || null, lampiranValue, incomeTransactionId, isWriteoff ? 1 : 0]
+        [id, mitraId, lockedTmdId || null, req.userId, repaymentAmount, date, note || null, lampiranValue, incomeTransactionId, isWriteoff ? 1 : 0]
       );
     });
 
@@ -1918,11 +1960,12 @@ const createRepayment = async (req, res, next) => {
       transactionId: id,
       requesterId: req.userId,
       reason: isWriteoff ? 'Pemutihan Piutang' : 'Pelunasan Baru',
-      oldData: { paid_amount: transaction.paid_amount, remaining_debt: transaction.remaining_debt },
+      oldData: { paid_amount: auditOldPaid, remaining_debt: auditOldRemaining },
       newData: {
         paid_amount: newTotalPaid,
         remaining_debt: newTotalRemaining,
         repayment_amount: repaymentAmount,
+        is_writeoff: isWriteoff,
         mitra: mitraDetail.mitra_nama
       },
       status: 'approved'
@@ -1930,9 +1973,12 @@ const createRepayment = async (req, res, next) => {
 
     res.status(201).json({
       success: true,
-      message: 'Pelunasan berhasil dicatat'
+      message: isWriteoff ? 'Pemutihan piutang berhasil dicatat' : 'Pelunasan berhasil dicatat'
     });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     console.error('=== CREATE REPAYMENT ERROR ===', error);
     next(error);
   }
@@ -1944,12 +1990,33 @@ const updateRepayment = async (req, res, next) => {
     const { id, repaymentId } = req.params;
     const { amount, date, note, lampiran, bank_account_id } = req.body;
 
+    const newAmount = parseFloat(amount);
+    if (!Number.isFinite(newAmount) || newAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'Nominal harus lebih dari 0' });
+    }
+
     const repayment = await TransactionRepayment.findById(repaymentId);
-    if (!repayment) {
+    if (!repayment || String(repayment.transaction_id) !== String(id)) {
       return res.status(404).json({ success: false, message: 'Data pelunasan tidak ditemukan' });
     }
 
+    const isWriteoff = Boolean(repayment.is_writeoff);
+    const effectiveNote = note !== undefined ? note : repayment.note;
+    if (isWriteoff && (!effectiveNote || !String(effectiveNote).trim())) {
+      return res.status(400).json({ success: false, message: 'Alasan / catatan pemutihan wajib diisi' });
+    }
+
     const transaction = await Transaction.findById(id);
+    if (!transaction) {
+      return res.status(404).json({ success: false, message: 'Transaksi tidak ditemukan' });
+    }
+
+    const Branch = require('../models/Branch');
+    const hasAccess = await Branch.userHasAccess(req.userId, transaction.branch_id, req.user.role);
+    if (!hasAccess) {
+      return res.status(403).json({ success: false, message: 'Akses ditolak' });
+    }
+
     let mitraDetail;
     if (repayment.transaction_mitra_detail_id) {
       mitraDetail = transaction.mitra_details.find(m => m.id === repayment.transaction_mitra_detail_id);
@@ -1957,84 +2024,130 @@ const updateRepayment = async (req, res, next) => {
       mitraDetail = transaction.mitra_details.find(m => m.mitra_piutang_id === repayment.mitra_piutang_id);
     }
 
-    const oldAmount = parseFloat(repayment.amount);
-    const newAmount = parseFloat(amount);
-    const diff = newAmount - oldAmount;
-
-    // Check if new amount exceeds remaining debt + old amount
-    if (diff > mitraDetail.remaining_debt) {
-      return res.status(400).json({
-        success: false,
-        message: `Nominal baru melebihi sisa hutang (Maks: ${mitraDetail.remaining_debt + oldAmount})`
-      });
-    }
-
     let lampiranValue = lampiran !== undefined ? lampiran : repayment.lampiran;
     if (Array.isArray(lampiranValue)) lampiranValue = JSON.stringify(lampiranValue);
 
+    let oldAmount = parseFloat(repayment.amount);
+
     await dbTransaction(async (conn) => {
-      // 1. Update mitra detail
-      if (repayment.transaction_mitra_detail_id) {
+      const [repRows] = await conn.execute(
+        `SELECT * FROM transaction_repayments WHERE id = ? AND deleted_at IS NULL FOR UPDATE`,
+        [repaymentId]
+      );
+      const lockedRep = repRows[0];
+      if (!lockedRep) {
+        const err = new Error('Data pelunasan tidak ditemukan');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      oldAmount = parseFloat(lockedRep.amount);
+      const diff = newAmount - oldAmount;
+      const paidDelta = isWriteoff ? 0 : diff;
+
+      const [txRows] = await conn.execute(
+        `SELECT id, remaining_debt FROM transactions WHERE id = ? AND status_deleted = false FOR UPDATE`,
+        [id]
+      );
+      const lockedTx = txRows[0];
+      let currentRemaining = lockedTx ? parseFloat(lockedTx.remaining_debt || 0) : 0;
+
+      if (lockedRep.transaction_mitra_detail_id) {
+        const [tmdRows] = await conn.execute(
+          `SELECT id, remaining_debt FROM transaction_mitra_details WHERE id = ? FOR UPDATE`,
+          [lockedRep.transaction_mitra_detail_id]
+        );
+        if (tmdRows[0]) currentRemaining = parseFloat(tmdRows[0].remaining_debt || 0);
+      } else {
+        const [tmdRows] = await conn.execute(
+          `SELECT id, remaining_debt FROM transaction_mitra_details WHERE transaction_id = ? AND mitra_piutang_id = ? FOR UPDATE`,
+          [id, lockedRep.mitra_piutang_id]
+        );
+        if (tmdRows[0]) currentRemaining = parseFloat(tmdRows[0].remaining_debt || 0);
+      }
+
+      if (diff > currentRemaining) {
+        const err = new Error(`Nominal baru melebihi sisa hutang (Maks: ${currentRemaining + oldAmount})`);
+        err.statusCode = 400;
+        throw err;
+      }
+
+      // 1. Update mitra detail (write-off does NOT touch paid_amount)
+      if (lockedRep.transaction_mitra_detail_id) {
         await conn.execute(
           `UPDATE transaction_mitra_details 
-           SET paid_amount = paid_amount + ?, remaining_debt = remaining_debt - ? 
+           SET paid_amount = GREATEST(0, paid_amount + ?), remaining_debt = GREATEST(0, remaining_debt - ?) 
            WHERE id = ?`,
-          [diff, diff, repayment.transaction_mitra_detail_id]
+          [paidDelta, diff, lockedRep.transaction_mitra_detail_id]
         );
       } else {
         await conn.execute(
           `UPDATE transaction_mitra_details 
-           SET paid_amount = paid_amount + ?, remaining_debt = remaining_debt - ? 
+           SET paid_amount = GREATEST(0, paid_amount + ?), remaining_debt = GREATEST(0, remaining_debt - ?) 
            WHERE transaction_id = ? AND mitra_piutang_id = ?`,
-          [diff, diff, id, repayment.mitra_piutang_id]
+          [paidDelta, diff, id, lockedRep.mitra_piutang_id]
         );
       }
 
       // 2. Update main transaction
       await conn.execute(
-        `UPDATE transactions SET paid_amount = paid_amount + ?, remaining_debt = remaining_debt - ? WHERE id = ?`,
-        [diff, diff, id]
+        `UPDATE transactions SET paid_amount = GREATEST(0, paid_amount + ?), remaining_debt = GREATEST(0, remaining_debt - ?) WHERE id = ?`,
+        [paidDelta, diff, id]
       );
 
-      // 3. Update associated income transaction if exists
-      if (repayment.income_transaction_id) {
-        if (bank_account_id !== undefined) {
-          const bankIdVal = bank_account_id ? parseInt(bank_account_id) : null;
+      // 3. Update associated income transaction ONLY for cash repayments
+      if (!isWriteoff && lockedRep.income_transaction_id) {
+        if (lockedRep.bulk_repayment_id) {
           await conn.execute(
-            `UPDATE transactions SET amount = ?, paid_amount = ?, note = ?, transaction_date = ?, lampiran = ?, bank_account_id = ? WHERE id = ?`,
-            [newAmount, newAmount, `Pelunasan Piutang (Update): ${mitraDetail.mitra_nama} (Ref: #${id})`, date, lampiranValue, bankIdVal, repayment.income_transaction_id]
+            `UPDATE transactions SET amount = GREATEST(0, amount + ?), paid_amount = GREATEST(0, paid_amount + ?) WHERE id = ?`,
+            [diff, diff, lockedRep.income_transaction_id]
           );
         } else {
-          await conn.execute(
-            `UPDATE transactions SET amount = ?, paid_amount = ?, note = ?, transaction_date = ?, lampiran = ? WHERE id = ?`,
-            [newAmount, newAmount, `Pelunasan Piutang (Update): ${mitraDetail.mitra_nama} (Ref: #${id})`, date, lampiranValue, repayment.income_transaction_id]
-          );
+          const incomeNote = (effectiveNote && String(effectiveNote).trim())
+            ? effectiveNote
+            : `Pelunasan Piutang (Update): ${mitraDetail ? mitraDetail.mitra_nama : ''} (Ref: #${id})`;
+          if (bank_account_id !== undefined) {
+            const bankIdVal = bank_account_id ? parseInt(bank_account_id, 10) : null;
+            await conn.execute(
+              `UPDATE transactions SET amount = ?, paid_amount = ?, note = ?, transaction_date = ?, lampiran = ?, bank_account_id = ? WHERE id = ?`,
+              [newAmount, newAmount, incomeNote, date, lampiranValue, bankIdVal, lockedRep.income_transaction_id]
+            );
+          } else {
+            await conn.execute(
+              `UPDATE transactions SET amount = ?, paid_amount = ?, note = ?, transaction_date = ?, lampiran = ? WHERE id = ?`,
+              [newAmount, newAmount, incomeNote, date, lampiranValue, lockedRep.income_transaction_id]
+            );
+          }
         }
       }
 
-      // 4. Update repayment record
-      await TransactionRepayment.update(repaymentId, {
-        amount: newAmount,
-        paymentDate: date,
-        note: note !== undefined ? note : repayment.note,
-        lampiran: lampiranValue
-      });
+      // 4. Update repayment record inside the same DB transaction
+      await conn.execute(
+        `UPDATE transaction_repayments
+         SET amount = ?, payment_date = ?, note = ?, lampiran = ?
+         WHERE id = ? AND deleted_at IS NULL`,
+        [newAmount, date, effectiveNote || null, lampiranValue || null, repaymentId]
+      );
     });
 
+    const mitraLabel = mitraDetail ? mitraDetail.mitra_nama : repayment.mitra_nama;
     await LogService.logActivity({
       userId: req.userId,
       branchId: transaction.branch_id,
-      action: 'Update Pelunasan',
+      action: isWriteoff ? 'Update Pemutihan' : 'Update Pelunasan',
       entityType: 'Transaction',
       entityId: id,
-      metadata: { description: `Memperbarui pelunasan mitra ${mitraDetail.mitra_nama} dari Rp ${oldAmount.toLocaleString('id-ID')} menjadi Rp ${newAmount.toLocaleString('id-ID')}` }
+      metadata: {
+        description: `Memperbarui ${isWriteoff ? 'pemutihan piutang' : 'pelunasan'} mitra ${mitraLabel} dari Rp ${oldAmount.toLocaleString('id-ID')} menjadi Rp ${newAmount.toLocaleString('id-ID')}`,
+        is_writeoff: isWriteoff
+      }
     });
 
     // 6. Add to transaction history (Audit Trail)
     await TransactionEdit.create({
       transactionId: id,
       requesterId: req.userId,
-      reason: 'Update Pelunasan',
+      reason: isWriteoff ? 'Update Pemutihan' : 'Update Pelunasan',
       oldData: {
         repayment_amount: oldAmount,
         note: repayment.note,
@@ -2043,16 +2156,23 @@ const updateRepayment = async (req, res, next) => {
       },
       newData: {
         repayment_amount: newAmount,
-        mitra: mitraDetail.mitra_nama,
-        note: note !== undefined ? note : repayment.note,
+        mitra: mitraLabel,
+        note: effectiveNote,
         date: date,
-        lampiran: lampiranValue
+        lampiran: lampiranValue,
+        is_writeoff: isWriteoff
       },
       status: 'approved'
     });
 
-    res.json({ success: true, message: 'Pelunasan berhasil diperbarui' });
+    res.json({
+      success: true,
+      message: isWriteoff ? 'Pemutihan piutang berhasil diperbarui' : 'Pelunasan berhasil diperbarui'
+    });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     next(error);
   }
 };
@@ -2063,13 +2183,21 @@ const deleteRepayment = async (req, res, next) => {
     const { id, repaymentId } = req.params;
 
     const repayment = await TransactionRepayment.findById(repaymentId);
-    if (!repayment) {
+    if (!repayment || String(repayment.transaction_id) !== String(id)) {
       return res.status(404).json({ success: false, message: 'Data pelunasan tidak ditemukan' });
     }
 
     const transaction = await Transaction.findById(id);
-    const amount = parseFloat(repayment.amount);
-    
+    if (!transaction) {
+      return res.status(404).json({ success: false, message: 'Transaksi tidak ditemukan' });
+    }
+
+    const Branch = require('../models/Branch');
+    const hasAccess = await Branch.userHasAccess(req.userId, transaction.branch_id, req.user.role);
+    if (!hasAccess) {
+      return res.status(403).json({ success: false, message: 'Akses ditolak' });
+    }
+
     let mitraDetail;
     if (repayment.transaction_mitra_detail_id) {
       mitraDetail = transaction.mitra_details.find(m => m.id === repayment.transaction_mitra_detail_id);
@@ -2077,32 +2205,64 @@ const deleteRepayment = async (req, res, next) => {
       mitraDetail = transaction.mitra_details.find(m => m.mitra_piutang_id === repayment.mitra_piutang_id);
     }
 
+    let amount = parseFloat(repayment.amount);
+    const isWriteoff = Boolean(repayment.is_writeoff);
+
     await dbTransaction(async (conn) => {
-      // 1. Revert balances
-      if (repayment.transaction_mitra_detail_id) {
+      const [repRows] = await conn.execute(
+        `SELECT * FROM transaction_repayments WHERE id = ? AND deleted_at IS NULL FOR UPDATE`,
+        [repaymentId]
+      );
+      const lockedRep = repRows[0];
+      if (!lockedRep) {
+        const err = new Error('Data pelunasan tidak ditemukan atau sudah dihapus');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      amount = parseFloat(lockedRep.amount);
+      const paidRevert = lockedRep.is_writeoff ? 0 : amount;
+
+      // 1. Revert balances (write-off never touched paid_amount)
+      if (lockedRep.transaction_mitra_detail_id) {
         await conn.execute(
           `UPDATE transaction_mitra_details 
-           SET paid_amount = paid_amount - ?, remaining_debt = remaining_debt + ? 
+           SET paid_amount = GREATEST(0, paid_amount - ?), remaining_debt = remaining_debt + ? 
            WHERE id = ?`,
-          [amount, amount, repayment.transaction_mitra_detail_id]
+          [paidRevert, amount, lockedRep.transaction_mitra_detail_id]
         );
       } else {
         await conn.execute(
           `UPDATE transaction_mitra_details 
-           SET paid_amount = paid_amount - ?, remaining_debt = remaining_debt + ? 
+           SET paid_amount = GREATEST(0, paid_amount - ?), remaining_debt = remaining_debt + ? 
            WHERE transaction_id = ? AND mitra_piutang_id = ?`,
-          [amount, amount, id, repayment.mitra_piutang_id]
+          [paidRevert, amount, id, lockedRep.mitra_piutang_id]
         );
       }
 
       await conn.execute(
-        `UPDATE transactions SET paid_amount = paid_amount - ?, remaining_debt = remaining_debt + ? WHERE id = ?`,
-        [amount, amount, id]
+        `UPDATE transactions SET paid_amount = GREATEST(0, paid_amount - ?), remaining_debt = remaining_debt + ? WHERE id = ?`,
+        [paidRevert, amount, id]
       );
 
-      // 2. Delete income transaction
-      if (repayment.income_transaction_id) {
-        await conn.execute(`UPDATE transactions SET status_deleted = 1 WHERE id = ?`, [repayment.income_transaction_id]);
+      // 2. Revert income transaction ONLY for cash repayments (proportionally if part of bulk)
+      if (!lockedRep.is_writeoff && lockedRep.income_transaction_id) {
+        if (lockedRep.bulk_repayment_id) {
+          const [incRows] = await conn.execute(
+            `SELECT id, amount FROM transactions WHERE id = ? AND status_deleted = false FOR UPDATE`,
+            [lockedRep.income_transaction_id]
+          );
+          if (incRows[0]) {
+            const newIncAmount = Math.max(0, (parseFloat(incRows[0].amount) || 0) - amount);
+            if (newIncAmount <= 0) {
+              await conn.execute(`UPDATE transactions SET status_deleted = 1, amount = 0, paid_amount = 0 WHERE id = ?`, [incRows[0].id]);
+            } else {
+              await conn.execute(`UPDATE transactions SET amount = ?, paid_amount = ? WHERE id = ?`, [newIncAmount, newIncAmount, incRows[0].id]);
+            }
+          }
+        } else {
+          await conn.execute(`UPDATE transactions SET status_deleted = 1 WHERE id = ?`, [lockedRep.income_transaction_id]);
+        }
       }
 
       // 3. Soft delete repayment record
@@ -2112,27 +2272,37 @@ const deleteRepayment = async (req, res, next) => {
       );
     });
 
+    const mitraLabel = mitraDetail ? mitraDetail.mitra_nama : (repayment.mitra_nama || 'Tidak diketahui');
     await LogService.logActivity({
       userId: req.userId,
       branchId: transaction.branch_id,
-      action: 'Hapus Pelunasan',
+      action: isWriteoff ? 'Hapus Pemutihan' : 'Hapus Pelunasan',
       entityType: 'Transaction',
       entityId: id,
-      metadata: { description: `Menghapus pelunasan Rp ${amount.toLocaleString('id-ID')} milik mitra ${mitraDetail ? mitraDetail.mitra_nama : 'Tidak diketahui'}` }
+      metadata: {
+        description: `Menghapus ${isWriteoff ? 'pemutihan piutang' : 'pelunasan'} Rp ${amount.toLocaleString('id-ID')} milik mitra ${mitraLabel}`,
+        is_writeoff: isWriteoff
+      }
     });
 
     // 4. Add to transaction history (Audit Trail)
     await TransactionEdit.create({
       transactionId: id,
       requesterId: req.userId,
-      reason: 'Hapus Pelunasan',
-      oldData: { repayment_amount: amount, mitra: mitraDetail ? mitraDetail.mitra_nama : 'Tidak diketahui' },
+      reason: isWriteoff ? 'Hapus Pemutihan' : 'Hapus Pelunasan',
+      oldData: { repayment_amount: amount, mitra: mitraLabel, is_writeoff: isWriteoff },
       newData: { status: 'deleted' },
       status: 'approved'
     });
 
-    res.json({ success: true, message: 'Pelunasan berhasil dihapus' });
+    res.json({
+      success: true,
+      message: isWriteoff ? 'Pemutihan piutang berhasil dihapus' : 'Pelunasan berhasil dihapus'
+    });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     next(error);
   }
 };

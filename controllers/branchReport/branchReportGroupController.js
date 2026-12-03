@@ -249,43 +249,14 @@ const getConsolidatedReport = async (req, res, next) => {
 
             const folderPengeluaran = expenseBreakdown.reduce((sum, item) => sum + (parseFloat(item.total) || 0), 0);
 
-            // Total Piutang Mitra
-            const mitraPiutangResult = await query(
-                `SELECT (
-                    SELECT COALESCE(SUM(t.remaining_debt + COALESCE((
-                      SELECT SUM(tr.amount)
-                      FROM transaction_repayments tr
-                      WHERE tr.transaction_id = t.id
-                        AND tr.payment_date > ?
-                        AND tr.deleted_at IS NULL
-                    ), 0)), 0)
-                    FROM transactions t
-                    JOIN mitra_piutang mp ON t.mitra_piutang_id = mp.id
-                    WHERE mp.branch_id = ? AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL) AND mp.deleted_at IS NULL
-                    AND t.transaction_date BETWEEN ? AND ?
-                    AND NOT EXISTS (SELECT 1 FROM transaction_mitra_details WHERE transaction_id = t.id)
-                  ) + (
-                    SELECT COALESCE(SUM(tmd.remaining_debt + COALESCE((
-                      SELECT SUM(tr.amount)
-                      FROM transaction_repayments tr
-                      WHERE tr.transaction_id = t.id
-                        AND (tr.transaction_mitra_detail_id = tmd.id OR (tr.transaction_mitra_detail_id IS NULL AND tr.mitra_piutang_id = mp.id))
-                        AND tr.payment_date > ?
-                        AND tr.deleted_at IS NULL
-                    ), 0)), 0)
-                    FROM transaction_mitra_details tmd
-                    JOIN transactions t ON tmd.transaction_id = t.id
-                    JOIN mitra_piutang mp ON tmd.mitra_piutang_id = mp.id
-                    WHERE mp.branch_id = ? AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL) AND mp.deleted_at IS NULL
-                    AND t.transaction_date BETWEEN ? AND ?
-                  ) as total_piutang`,
-                [
-                  endDate + ' 23:59:59', branchId, startDate + ' 00:00:00', endDate + ' 23:59:59',
-                  endDate + ' 23:59:59', branchId, startDate + ' 00:00:00', endDate + ' 23:59:59'
-                ]
-            );
-            const totalPiutangMitra = parseFloat(mitraPiutangResult[0]?.total_piutang) || 0;
-            const branchPengeluaran = folderPengeluaran + totalPiutangMitra;
+            // Total Piutang Mitra (termasuk write-off non-kas agar tidak menggelembungkan profit/saldo kas)
+            const piutangBreakdown = await MitraPiutang.getPeriodPiutangBreakdown({
+                branchId,
+                startDate,
+                endDate
+            });
+            const totalPiutangMitra = piutangBreakdown.activePiutang;
+            const branchPengeluaran = folderPengeluaran + piutangBreakdown.totalDeduction;
             const branchSaldo = branchOmzet - branchPengeluaran;
 
             // Count transactions
@@ -412,6 +383,8 @@ const getGroupFinancialReport = async (req, res, next) => {
         let totalSystemOmzet = 0;
         let totalSystemPengeluaran = 0;
         let totalMitraPiutangGroup = 0;
+        let totalSamePeriodWriteoffGroup = 0;
+        let totalPeriodPemutihanGroup = 0;
         let totalPelunasanPiutang = 0;
         let totalUnallocatedOmzet = 0;
         const aggregatedExpensesMap = {};
@@ -497,44 +470,17 @@ const getGroupFinancialReport = async (req, res, next) => {
                 [endDate, branchId, startDate, endDate, branchId, branchId, startDate, endDate, branchId, startDate, endDate, startDate]
             );
 
-            // 3. Mitra Piutang
+            // 3. Mitra Piutang & Write-off (Refund Penjualan)
             const folderPengeluaran = expenseBreakdown.reduce((sum, item) => sum + (parseFloat(item.total) || 0), 0);
-            const mitraPiutangResult = await query(
-                `SELECT (
-                    SELECT COALESCE(SUM(t.remaining_debt + COALESCE((
-                      SELECT SUM(tr.amount)
-                      FROM transaction_repayments tr
-                      WHERE tr.transaction_id = t.id
-                        AND tr.payment_date > ?
-                        AND tr.deleted_at IS NULL
-                    ), 0)), 0)
-                    FROM transactions t
-                    JOIN mitra_piutang mp ON t.mitra_piutang_id = mp.id
-                    WHERE mp.branch_id = ? AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL) AND mp.deleted_at IS NULL
-                    AND t.transaction_date BETWEEN ? AND ?
-                    AND NOT EXISTS (SELECT 1 FROM transaction_mitra_details WHERE transaction_id = t.id)
-                  ) + (
-                    SELECT COALESCE(SUM(tmd.remaining_debt + COALESCE((
-                      SELECT SUM(tr.amount)
-                      FROM transaction_repayments tr
-                      WHERE tr.transaction_id = t.id
-                        AND (tr.transaction_mitra_detail_id = tmd.id OR (tr.transaction_mitra_detail_id IS NULL AND tr.mitra_piutang_id = mp.id))
-                        AND tr.payment_date > ?
-                        AND tr.deleted_at IS NULL
-                    ), 0)), 0)
-                    FROM transaction_mitra_details tmd
-                    JOIN transactions t ON tmd.transaction_id = t.id
-                    JOIN mitra_piutang mp ON tmd.mitra_piutang_id = mp.id
-                    WHERE mp.branch_id = ? AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL) AND mp.deleted_at IS NULL
-                    AND t.transaction_date BETWEEN ? AND ?
-                  ) as total_piutang`,
-                [
-                  endDate + ' 23:59:59', branchId, startDate + ' 00:00:00', endDate + ' 23:59:59',
-                  endDate + ' 23:59:59', branchId, startDate + ' 00:00:00', endDate + ' 23:59:59'
-                ]
-            );
-            const totalPiutangMitra = parseFloat(mitraPiutangResult[0]?.total_piutang) || 0;
-            const branchPengeluaran = folderPengeluaran + totalPiutangMitra;
+            const piutangBreakdown = await MitraPiutang.getPeriodPiutangBreakdown({
+                branchId,
+                startDate,
+                endDate
+            });
+            const totalPiutangMitra = piutangBreakdown.activePiutang;
+            const branchSamePeriodWriteoff = piutangBreakdown.samePeriodWriteoff;
+            const branchPeriodPemutihan = piutangBreakdown.periodPemutihan;
+            const branchPengeluaran = folderPengeluaran + piutangBreakdown.totalDeduction;
             const branchSaldo = branchOmzet - branchPengeluaran;
 
             // 4. Sales Channels (per-transaction PB1 reconciled)
@@ -594,6 +540,12 @@ const getGroupFinancialReport = async (req, res, next) => {
             }
             if (totalPiutangMitra > 0) {
                 totalMitraPiutangGroup += totalPiutangMitra;
+            }
+            if (branchSamePeriodWriteoff > 0) {
+                totalSamePeriodWriteoffGroup += branchSamePeriodWriteoff;
+            }
+            if (branchPeriodPemutihan > 0) {
+                totalPeriodPemutihanGroup += branchPeriodPemutihan;
             }
 
             // Aggregate product items (Rincian Kategori) per branch
@@ -803,7 +755,9 @@ const getGroupFinancialReport = async (req, res, next) => {
             .filter(item => item.is_active)
             .reduce((sum, item) => sum + (parseFloat(item.total) || 0), 0);
         const activePiutang = isPiutangDisabled ? 0 : totalMitraPiutangGroup;
-        const activePengeluaranTotal = activeExpenseFromBreakdown + activePiutang;
+        const activeSamePeriodWriteoff = isPiutangDisabled ? 0 : totalSamePeriodWriteoffGroup;
+        const activePeriodPemutihan = isPiutangDisabled ? 0 : (totalPeriodPemutihanGroup > 0 ? totalPeriodPemutihanGroup : totalSamePeriodWriteoffGroup);
+        const activePengeluaranTotal = activeExpenseFromBreakdown + activePiutang + activeSamePeriodWriteoff;
 
         // Active Omzet (if any income breakdown category is disabled)
         const hasDisabledIncome = disabledList.some(d => incomeBreakdown.some(i => i.category_name === d));
@@ -823,12 +777,15 @@ const getGroupFinancialReport = async (req, res, next) => {
             omzet_total: activeOmzetTotal,
             raw_omzet_total: totalSystemOmzet,
             pengeluaran_total: activePengeluaranTotal,
-            pure_pengeluaran: activePengeluaranTotal - activePiutang,
+            pure_pengeluaran: activeExpenseFromBreakdown,
             raw_pengeluaran_total: totalSystemPengeluaran,
-            raw_pure_pengeluaran: totalSystemPengeluaran - totalMitraPiutangGroup,
+            raw_pure_pengeluaran: totalSystemPengeluaran - totalMitraPiutangGroup - totalSamePeriodWriteoffGroup,
             piutang_mitra: activePiutang,
             total_piutang_mitra: activePiutang,
             raw_piutang_mitra: totalMitraPiutangGroup,
+            refund_penjualan: activePeriodPemutihan,
+            refund_penjualan_deduction: activeSamePeriodWriteoff,
+            period_pemutihan: totalPeriodPemutihanGroup,
             is_piutang_disabled: isPiutangDisabled,
             piutang_label: piutangLabel,
             profit: activeProfit,

@@ -427,8 +427,24 @@ const bulkRepayment = async (req, res, next) => {
 
     const bulkRepaymentId = `BLK-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const allocations = [];
+    const paidFactor = isWriteoff ? 0 : 1;
 
     await dbTransaction(async (conn) => {
+      // Lock mitra_piutang row for initial_balance consistency
+      const [mitraRows] = await conn.execute(
+        `SELECT id, initial_balance, initial_balance_paid, initial_balance_date
+         FROM mitra_piutang
+         WHERE id = ? AND branch_id = ? AND deleted_at IS NULL
+         FOR UPDATE`,
+        [mitraId, parseInt(branchId)]
+      );
+      const lockedMitra = mitraRows[0];
+      if (!lockedMitra) {
+        const err = new Error('Mitra Piutang not found');
+        err.statusCode = 404;
+        throw err;
+      }
+
       let remainingToAllocate = repaymentAmount;
 
       // Ambil daftar piutang transaksi (FIFO: tanggal paling lama -> ID paling lama)
@@ -452,13 +468,13 @@ const bulkRepayment = async (req, res, next) => {
       );
 
       // Gabungkan Saldo Awal (jika ada) & Transaksi Piutang berdasarkan urutan tanggal terlama (FIFO murni)
-      const initialBalance = parseFloat(existingMitra.initial_balance || 0);
-      const initialBalancePaid = parseFloat(existingMitra.initial_balance_paid || 0);
+      const initialBalance = parseFloat(lockedMitra.initial_balance || 0);
+      const initialBalancePaid = parseFloat(lockedMitra.initial_balance_paid || 0);
       const remainingInitial = Math.max(0, initialBalance - initialBalancePaid);
-      const initDateStr = existingMitra.initial_balance_date
-        ? (typeof existingMitra.initial_balance_date === 'string'
-            ? existingMitra.initial_balance_date.split('T')[0]
-            : new Date(existingMitra.initial_balance_date).toISOString().split('T')[0])
+      const initDateStr = lockedMitra.initial_balance_date
+        ? (typeof lockedMitra.initial_balance_date === 'string'
+            ? lockedMitra.initial_balance_date.split('T')[0]
+            : new Date(lockedMitra.initial_balance_date).toISOString().split('T')[0])
         : '0000-01-01';
 
       const fifoQueue = [];
@@ -483,6 +499,15 @@ const bulkRepayment = async (req, res, next) => {
             row
           });
         }
+      }
+
+      const lockedTotalPiutang = fifoQueue.reduce((sum, item) => sum + item.remaining, 0);
+      if (repaymentAmount > lockedTotalPiutang) {
+        const err = new Error(
+          `Nominal ${isWriteoff ? 'pemutihan' : 'pelunasan'} (Rp ${repaymentAmount.toLocaleString('id-ID')}) melebihi total piutang mitra (Rp ${lockedTotalPiutang.toLocaleString('id-ID')})`
+        );
+        err.statusCode = 400;
+        throw err;
       }
 
       fifoQueue.sort((a, b) => {
@@ -527,21 +552,22 @@ const bulkRepayment = async (req, res, next) => {
           const row = item.row;
           const isMultiMitra = !!row.tmd_id;
           const alloc = Math.min(remainingToAllocate, item.remaining);
+          const paidAlloc = alloc * paidFactor;
 
           if (isMultiMitra) {
             await conn.execute(
               `UPDATE transaction_mitra_details 
-               SET paid_amount = paid_amount + ?, remaining_debt = remaining_debt - ? 
+               SET paid_amount = paid_amount + ?, remaining_debt = GREATEST(0, remaining_debt - ?) 
                WHERE id = ?`,
-              [alloc, alloc, row.tmd_id]
+              [paidAlloc, alloc, row.tmd_id]
             );
           }
 
           await conn.execute(
             `UPDATE transactions 
-             SET paid_amount = paid_amount + ?, remaining_debt = remaining_debt - ? 
+             SET paid_amount = paid_amount + ?, remaining_debt = GREATEST(0, remaining_debt - ?) 
              WHERE id = ?`,
-            [alloc, alloc, row.transaction_id]
+            [paidAlloc, alloc, row.transaction_id]
           );
 
           await conn.execute(
@@ -616,6 +642,9 @@ const bulkRepayment = async (req, res, next) => {
       }
     });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     console.error('=== BULK REPAYMENT ERROR ===', error);
     next(error);
   }

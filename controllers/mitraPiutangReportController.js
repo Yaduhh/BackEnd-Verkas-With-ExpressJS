@@ -146,12 +146,15 @@ const deleteMitraRepayment = async (req, res, next) => {
       }
 
       const amount = parseFloat(repayment.amount) || 0;
+      const isWriteoff = Boolean(repayment.is_writeoff);
+      const paidRevert = isWriteoff ? 0 : amount;
       deletedInfo = {
         id: repayment.id,
         transaction_id: repayment.transaction_id,
         mitra_piutang_id: repayment.mitra_piutang_id,
         mitra_nama: repayment.mitra_nama,
-        amount
+        amount,
+        is_writeoff: isWriteoff
       };
 
       // 1. Revert piutang balance (Saldo Awal vs Nota Transaksi)
@@ -170,7 +173,7 @@ const deleteMitraRepayment = async (req, res, next) => {
              SET paid_amount = GREATEST(0, paid_amount - ?),
                  remaining_debt = remaining_debt + ?
              WHERE id = ?`,
-            [amount, amount, repayment.transaction_mitra_detail_id]
+            [paidRevert, amount, repayment.transaction_mitra_detail_id]
           );
         } else {
           await conn.execute(
@@ -178,7 +181,7 @@ const deleteMitraRepayment = async (req, res, next) => {
              SET paid_amount = GREATEST(0, paid_amount - ?),
                  remaining_debt = remaining_debt + ?
              WHERE transaction_id = ? AND mitra_piutang_id = ?`,
-            [amount, amount, repayment.transaction_id, repayment.mitra_piutang_id]
+            [paidRevert, amount, repayment.transaction_id, repayment.mitra_piutang_id]
           );
         }
 
@@ -187,7 +190,7 @@ const deleteMitraRepayment = async (req, res, next) => {
            SET paid_amount = GREATEST(0, paid_amount - ?),
                remaining_debt = remaining_debt + ?
            WHERE id = ?`,
-          [amount, amount, repayment.transaction_id]
+          [paidRevert, amount, repayment.transaction_id]
         );
       }
 
@@ -253,16 +256,18 @@ const deleteMitraRepayment = async (req, res, next) => {
       );
     });
 
+    const isWriteoff = Boolean(deletedInfo.is_writeoff);
     await LogService.logActivity({
       userId: req.userId,
       branchId: parsedBranchId,
-      action: 'Hapus Pelunasan Mitra',
+      action: isWriteoff ? 'Hapus Pemutihan Mitra' : 'Hapus Pelunasan Mitra',
       entityType: 'TransactionRepayment',
       entityId: deletedInfo.id,
       metadata: {
-        description: `Menghapus (soft delete) pelunasan Rp ${deletedInfo.amount.toLocaleString('id-ID')} milik mitra ${deletedInfo.mitra_nama}`,
+        description: `Menghapus (soft delete) ${isWriteoff ? 'pemutihan piutang' : 'pelunasan'} Rp ${deletedInfo.amount.toLocaleString('id-ID')} milik mitra ${deletedInfo.mitra_nama}`,
         transaction_id: deletedInfo.transaction_id,
-        mitra_piutang_id: deletedInfo.mitra_piutang_id
+        mitra_piutang_id: deletedInfo.mitra_piutang_id,
+        is_writeoff: isWriteoff
       }
     });
 
@@ -270,8 +275,8 @@ const deleteMitraRepayment = async (req, res, next) => {
       await TransactionEdit.create({
         transactionId: deletedInfo.transaction_id,
         requesterId: req.userId,
-        reason: 'Hapus Pelunasan Mitra',
-        oldData: { repayment_amount: deletedInfo.amount, mitra: deletedInfo.mitra_nama },
+        reason: isWriteoff ? 'Hapus Pemutihan Mitra' : 'Hapus Pelunasan Mitra',
+        oldData: { repayment_amount: deletedInfo.amount, mitra: deletedInfo.mitra_nama, is_writeoff: isWriteoff },
         newData: { status: 'deleted' },
         status: 'approved'
       });
@@ -279,7 +284,7 @@ const deleteMitraRepayment = async (req, res, next) => {
 
     res.json({
       success: true,
-      message: 'Pelunasan berhasil dihapus dan sisa piutang telah disesuaikan'
+      message: `${isWriteoff ? 'Pemutihan' : 'Pelunasan'} berhasil dihapus dan sisa piutang telah disesuaikan`
     });
   } catch (error) {
     if (error.statusCode) {

@@ -4794,10 +4794,13 @@ class CashierReport {
         !existing.transaction_mitra_detail_id &&
         String(existing.tx_ext_ref || '') === `cashier_report_piutang_${existing.id}`;
 
-      let totalRepayments = 0;
+      let totalCashRepayments = 0;
+      let totalWriteoffs = 0;
       if (existing.transaction_mitra_detail_id) {
         const [repayRows] = await conn.execute(
-          `SELECT COALESCE(SUM(amount), 0) as total_repaid
+          `SELECT
+             COALESCE(SUM(CASE WHEN COALESCE(is_writeoff, 0) = 0 THEN amount ELSE 0 END), 0) as total_cash_repaid,
+             COALESCE(SUM(CASE WHEN COALESCE(is_writeoff, 0) = 1 THEN amount ELSE 0 END), 0) as total_writeoff
            FROM transaction_repayments
            WHERE (
              transaction_mitra_detail_id = ?
@@ -4805,25 +4808,31 @@ class CashierReport {
            ) AND deleted_at IS NULL`,
           [existing.transaction_mitra_detail_id, existing.transaction_id || 0, existing.mitra_piutang_id]
         );
-        totalRepayments = round2(repayRows[0]?.total_repaid || 0);
+        totalCashRepayments = round2(repayRows[0]?.total_cash_repaid || 0);
+        totalWriteoffs = round2(repayRows[0]?.total_writeoff || 0);
       } else if (isLegacyStandalone && existing.transaction_id) {
         const [repayRows] = await conn.execute(
-          `SELECT COALESCE(SUM(amount), 0) as total_repaid
+          `SELECT
+             COALESCE(SUM(CASE WHEN COALESCE(is_writeoff, 0) = 0 THEN amount ELSE 0 END), 0) as total_cash_repaid,
+             COALESCE(SUM(CASE WHEN COALESCE(is_writeoff, 0) = 1 THEN amount ELSE 0 END), 0) as total_writeoff
            FROM transaction_repayments
            WHERE transaction_id = ? AND deleted_at IS NULL`,
           [existing.transaction_id]
         );
-        totalRepayments = round2(repayRows[0]?.total_repaid || 0);
+        totalCashRepayments = round2(repayRows[0]?.total_cash_repaid || 0);
+        totalWriteoffs = round2(repayRows[0]?.total_writeoff || 0);
       }
+      const totalRepayments = totalCashRepayments;
 
-      // Enforce audit-piutang-kas formula: remaining_debt = Porsi Nominal - max(DP, Total Repayments)
-      const effectivePaid = Math.max(paidAmount, totalRepayments);
-      if (amount < effectivePaid) {
-        const err = new Error(`Nominal piutang tidak boleh lebih kecil dari pembayaran/cicilan yang sudah masuk (${formatCurrencySimple(effectivePaid)}).`);
+      // Enforce audit-piutang-kas formula: remaining_debt = Porsi Nominal - max(DP, Cash Repayments) - Write-offs
+      const effectivePaid = Math.max(paidAmount, totalCashRepayments);
+      const totalSettled = round2(effectivePaid + totalWriteoffs);
+      if (amount < totalSettled) {
+        const err = new Error(`Nominal piutang tidak boleh lebih kecil dari pembayaran & pemutihan yang sudah tercatat (${formatCurrencySimple(totalSettled)}).`);
         err.statusCode = 400;
         throw err;
       }
-      const remainingDebt = Math.max(0, round2(amount - effectivePaid));
+      const remainingDebt = Math.max(0, round2(amount - totalSettled));
 
       const omzetTxId = await this._resolveOmzetTransactionForReport(conn, {
         reportId: existing.report_id,

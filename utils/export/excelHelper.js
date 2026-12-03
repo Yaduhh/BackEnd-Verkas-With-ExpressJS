@@ -1365,9 +1365,19 @@ async function exportFinancialReportToExcel(data, filename, branchName, selected
         renderRingkasanRow(piutangLabel, piutangAmount, piutangPerc, 'FFFFF2CC');
     }
 
-    const totalProfitAmount = Number(data.profit) !== undefined && !isNaN(Number(data.profit))
+    const refundPenjualanAmount = Number(data.refund_penjualan) || 0;
+    const refundPenjualanDeduction =
+        data.refund_penjualan_deduction !== undefined && data.refund_penjualan_deduction !== null
+            ? Number(data.refund_penjualan_deduction)
+            : refundPenjualanAmount;
+    if (refundPenjualanAmount > 0) {
+        const refundPerc = totalPemasukanFinal > 0 ? (refundPenjualanAmount / totalPemasukanFinal) : 0;
+        renderRingkasanRow('REFUND PENJUALAN', refundPenjualanAmount, refundPerc, 'FFFCE4D6');
+    }
+
+    const totalProfitAmount = (data.profit !== undefined && data.profit !== null && !isNaN(Number(data.profit)))
         ? Number(data.profit)
-        : (totalPemasukanFinal - totalPengeluaran - piutangAmount);
+        : (totalPemasukanFinal - totalPengeluaran - piutangAmount - refundPenjualanDeduction);
     const profitPerc = totalPemasukanFinal > 0 ? (totalProfitAmount / totalPemasukanFinal) : 0;
     renderRingkasanRow('PROFIT/SELISIH', totalProfitAmount, profitPerc, 'FFD9E2F3');
 

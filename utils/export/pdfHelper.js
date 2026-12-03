@@ -1644,8 +1644,13 @@ async function exportFinancialReportToPDF(data, filename, branchName, selectedMo
     }
 
     // 4. RINGKASAN SECTION
+    const refundPenjualanAmount = Number(data.refund_penjualan) || 0;
+    const refundPenjualanDeduction =
+        data.refund_penjualan_deduction !== undefined && data.refund_penjualan_deduction !== null
+            ? Number(data.refund_penjualan_deduction)
+            : refundPenjualanAmount;
     const ringkasanH = 21.5;
-    const ringkasanRowCount = piutangAmount > 0 ? 4 : 3;
+    const ringkasanRowCount = 3 + (piutangAmount > 0 ? 1 : 0) + (refundPenjualanAmount > 0 ? 1 : 0);
     checkNewPage(ringkasanH + rowH * ringkasanRowCount + 10);
 
     drawCell(margin, y, contentWidth, ringkasanH, {
@@ -1679,10 +1684,19 @@ async function exportFinancialReportToPDF(data, filename, branchName, selectedMo
         y += rowH;
     }
 
+    // Row: REFUND PENJUALAN (#fce4d6) - ditampilkan jika ada pemutihan piutang
+    if (refundPenjualanAmount > 0) {
+        const refundPerc = formatPercent(refundPenjualanAmount, totalPemasukanFinal);
+        drawCell(margin, y, wNo + wName, rowH, { bg: '#fce4d6', text: 'REFUND PENJUALAN', font: fontBold, fontSize: 9.5, paddingLeft: 8 });
+        drawCell(margin + wNo + wName, y, wAmount, rowH, { bg: '#fce4d6', rpPrefix: true, rpAmount: formatCurrencyForPDF(refundPenjualanAmount), font: fontBold, fontSize: 9.5 });
+        drawCell(margin + wNo + wName + wAmount, y, wPerc, rowH, { bg: '#fce4d6', text: refundPerc, font: fontBold, fontSize: 9.5, align: 'center' });
+        y += rowH;
+    }
+
     // Row 3: PROFIT/SELISIH (#d9e2f3)
-    const totalProfitAmount = Number(data.profit) !== undefined && !isNaN(Number(data.profit))
+    const totalProfitAmount = (data.profit !== undefined && data.profit !== null && !isNaN(Number(data.profit)))
         ? Number(data.profit)
-        : (totalPemasukanFinal - totalPengeluaran - piutangAmount);
+        : (totalPemasukanFinal - totalPengeluaran - piutangAmount - refundPenjualanDeduction);
     const profitPerc = formatPercent(totalProfitAmount, totalPemasukanFinal);
 
     drawCell(margin, y, wNo + wName, rowH, { bg: '#d9e2f3', text: 'PROFIT/SELISIH', font: fontBold, fontSize: 9.5, paddingLeft: 8 });
@@ -2663,7 +2677,12 @@ async function exportInvestorReportToPDF(data, filename, branchLabel, dateObj, w
         }
     });
 
-    // Determine where to place Piutang row based on data.expense_order
+    const refundPenjualanDeduction =
+        data.refund_penjualan_deduction !== undefined && data.refund_penjualan_deduction !== null
+            ? Number(data.refund_penjualan_deduction)
+            : (Number(data.refund_penjualan) || 0);
+
+    // Determine where to place Piutang & Refund Penjualan rows based on data.expense_order
     const piutangGroup = {
         parent: {
             category_name: 'Piutang',
@@ -2672,6 +2691,18 @@ async function exportInvestorReportToPDF(data, filename, branchLabel, dateObj, w
         },
         children: [],
     };
+    const refundGroup = {
+        parent: {
+            category_name: 'Refund Penjualan',
+            total: refundPenjualanDeduction,
+            is_refund_penjualan: true,
+        },
+        children: [],
+    };
+    const pushPiutangAndRefund = (targetArr) => {
+        if (piutangAmount > 0) targetArr.push(piutangGroup);
+        if (refundPenjualanDeduction > 0) targetArr.push(refundGroup);
+    };
 
     const savedOrder = Array.isArray(data.expense_order) ? data.expense_order : [];
     const piutangOrderIdx = savedOrder.findIndex((k) => String(k || '').toUpperCase().startsWith('PIUTANG'));
@@ -2679,7 +2710,7 @@ async function exportInvestorReportToPDF(data, filename, branchLabel, dateObj, w
     const orderedGroups = [];
     let piutangInserted = false;
 
-    if (piutangAmount > 0) {
+    if (piutangAmount > 0 || refundPenjualanDeduction > 0) {
         if (piutangOrderIdx !== -1) {
             const keysBeforePiutang = new Set(
                 savedOrder.slice(0, piutangOrderIdx).map((k) => String(k || '').toLowerCase().trim())
@@ -2687,26 +2718,26 @@ async function exportInvestorReportToPDF(data, filename, branchLabel, dateObj, w
             parentGroups.forEach((g) => {
                 const gKey = String(g.parent.category_name || '').toLowerCase().trim();
                 if (!piutangInserted && !keysBeforePiutang.has(gKey)) {
-                    orderedGroups.push(piutangGroup);
+                    pushPiutangAndRefund(orderedGroups);
                     piutangInserted = true;
                 }
                 orderedGroups.push(g);
             });
             if (!piutangInserted) {
-                orderedGroups.push(piutangGroup);
+                pushPiutangAndRefund(orderedGroups);
                 piutangInserted = true;
             }
         } else {
             // Default: place Piutang after regular non-simpanan categories, before Simpanan categories
             parentGroups.forEach((g) => {
                 if (!piutangInserted && isSimpananItem(g.parent.category_name)) {
-                    orderedGroups.push(piutangGroup);
+                    pushPiutangAndRefund(orderedGroups);
                     piutangInserted = true;
                 }
                 orderedGroups.push(g);
             });
             if (!piutangInserted) {
-                orderedGroups.push(piutangGroup);
+                pushPiutangAndRefund(orderedGroups);
                 piutangInserted = true;
             }
         }
@@ -2754,7 +2785,7 @@ async function exportInvestorReportToPDF(data, filename, branchLabel, dateObj, w
             : rawExpList
                   .filter((x) => !x.is_sub_item)
                   .reduce((s, x) => s + (Number(x.total) || 0), 0);
-    const totalPengeluaranFinal = purePengeluaran + piutangAmount;
+    const totalPengeluaranFinal = purePengeluaran + piutangAmount + refundPenjualanDeduction;
     const profitFinal = totalPemasukanFinal - totalPengeluaranFinal;
 
     // 4. Bagi Hasil Rows
