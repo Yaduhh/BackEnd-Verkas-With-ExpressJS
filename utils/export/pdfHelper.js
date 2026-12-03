@@ -1350,10 +1350,18 @@ async function exportFinancialReportToPDF(data, filename, branchName, selectedMo
     const branchLabel = (options.branchCode && options.branchCode.trim())
         ? options.branchCode.trim()
         : branchName;
+    const branchTitleUpper = branchLabel.toUpperCase();
 
     doc.font(fontBold).fontSize(15).fillColor('#ffff00');
     doc.text('LAP. KEU', margin, y + 9, { width: contentWidth, align: 'center' });
-    doc.text(branchLabel.toUpperCase(), margin, y + 28, { width: contentWidth, align: 'center' });
+
+    let branchTitleSize = 15;
+    while (branchTitleSize > 10 && doc.font(fontBold).fontSize(branchTitleSize).widthOfString(branchTitleUpper) > 290) {
+        branchTitleSize -= 0.5;
+    }
+    const branchTitleY = y + 28 + (15 - branchTitleSize) * 0.4;
+    doc.font(fontBold).fontSize(branchTitleSize).fillColor('#ffff00');
+    doc.text(branchTitleUpper, margin, branchTitleY, { width: contentWidth, align: 'center' });
 
     // Right Info: Month and Working Days
     const monthShortNames = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];

@@ -953,6 +953,19 @@ const buildGroupExportExpenseBreakdown = (reportData) => {
     return processed;
 };
 
+const resolveGroupExportDisplay = (groupName, reportData) => {
+    const raw = String(groupName || '').trim();
+    const upper = raw.toUpperCase();
+    if (raw && upper !== 'ALL' && upper !== 'SEMUA' && upper !== 'GABUNGAN') {
+        return raw;
+    }
+    const branches = Array.isArray(reportData?.branches) ? reportData.branches : [];
+    if (branches.length === 1) {
+        return (branches[0].code && branches[0].code.trim()) || branches[0].name || 'Semua Buku Kas';
+    }
+    return 'Semua Buku Kas';
+};
+
 /**
  * GET /api/branch-reports/consolidated/export?group_name=Bahan%20Baku&month=10&year=2026
  */
@@ -968,7 +981,8 @@ const exportGroupPdf = async (req, res, next) => {
         if (!reportData) return res.status(404).json({ success: false, message: 'Tidak ada data buku kas dalam grup ini' });
 
         // helper imported above
-        const groupLabel = group_name ? `Grup_${group_name.replace(/\s+/g, '_')}` : 'Grup_Gabungan';
+        const displayGroupName = resolveGroupExportDisplay(group_name, reportData);
+        const groupLabel = `Grup_${displayGroupName.replace(/\s+/g, '_')}`;
         const filename = generateFilename('PDF', `Laporan_Keuangan_${groupLabel}`);
         const selectedMonthDate = new Date(year, month - 1, 1);
 
@@ -984,13 +998,13 @@ const exportGroupPdf = async (req, res, next) => {
         const filepath = await exportFinancialReportToPDF(
             dataForPdf, 
             filename, 
-            groupLabel, 
+            displayGroupName, 
             selectedMonthDate, 
             workingDays, 
             { 
                 printedBy: req.user?.name || req.user?.email || 'Owner',
-                branchCode: 'GABUNGAN',
-                branchName: group_name ? `Grup: ${group_name}` : 'Semua Buku Kas'
+                branchCode: displayGroupName,
+                branchName: displayGroupName === 'Semua Buku Kas' ? 'Semua Buku Kas' : `Grup: ${displayGroupName}`
             }
         );
 
@@ -1029,7 +1043,8 @@ const exportGroupImage = async (req, res, next) => {
         if (!reportData) return res.status(404).json({ success: false, message: 'Tidak ada data buku kas dalam grup ini' });
 
         // helper imported above
-        const groupLabel = group_name ? `Grup_${group_name.replace(/\s+/g, '_')}` : 'Grup_Gabungan';
+        const displayGroupName = resolveGroupExportDisplay(group_name, reportData);
+        const groupLabel = `Grup_${displayGroupName.replace(/\s+/g, '_')}`;
         const filename = generateFilename('JPEG', `Laporan_Keuangan_${groupLabel}`);
         const pdfFilename = generateFilename('PDF', `Laporan_Keuangan_${groupLabel}`);
         const selectedMonthDate = new Date(year, month - 1, 1);
@@ -1046,13 +1061,13 @@ const exportGroupImage = async (req, res, next) => {
         const pdfPath = await exportFinancialReportToPDF(
             dataForPdf, 
             pdfFilename, 
-            groupLabel, 
+            displayGroupName, 
             selectedMonthDate, 
             workingDays, 
             { 
                 printedBy: req.user?.name || req.user?.email || 'Owner',
-                branchCode: 'GABUNGAN',
-                branchName: group_name ? `Grup: ${group_name}` : 'Semua Buku Kas'
+                branchCode: displayGroupName,
+                branchName: displayGroupName === 'Semua Buku Kas' ? 'Semua Buku Kas' : `Grup: ${displayGroupName}`
             }
         );
 
@@ -1085,7 +1100,8 @@ const exportGroupExcel = async (req, res, next) => {
         const reportData = await getGroupFinancialReport(fakeReq, res, next);
         if (!reportData) return res.status(404).json({ success: false, message: 'Tidak ada data buku kas dalam grup ini' });
 
-        const groupLabel = group_name ? `Grup_${group_name.replace(/\s+/g, '_')}` : 'Grup_Gabungan';
+        const displayGroupName = resolveGroupExportDisplay(group_name, reportData);
+        const groupLabel = `Grup_${displayGroupName.replace(/\s+/g, '_')}`;
         const filename = generateFilename('XLS', `Laporan_Keuangan_${groupLabel}`);
         const selectedMonthDate = new Date(year, month - 1, 1);
 
@@ -1101,13 +1117,13 @@ const exportGroupExcel = async (req, res, next) => {
         const filepath = await exportFinancialReportToExcel(
             dataForExcel, 
             filename, 
-            groupLabel, 
+            displayGroupName, 
             selectedMonthDate, 
             workingDays, 
             { 
                 printedBy: req.user?.name || req.user?.email || 'Owner',
-                branchCode: 'GABUNGAN',
-                branchName: group_name ? `Grup: ${group_name}` : 'Semua Buku Kas'
+                branchCode: displayGroupName,
+                branchName: displayGroupName === 'Semua Buku Kas' ? 'Semua Buku Kas' : `Grup: ${displayGroupName}`
             }
         );
 
@@ -1232,12 +1248,13 @@ const exportGroupBagiHasilPdf = async (req, res, next) => {
         const reportData = await getGroupFinancialReport(fakeReq, res, next);
         if (!reportData) return res.status(404).json({ success: false, message: 'Tidak ada data buku kas dalam grup ini' });
 
-        const groupLabel = group_name ? `Grup_${group_name.replace(/\s+/g, '_')}` : 'Grup_Gabungan';
+        const displayGroupName = resolveGroupExportDisplay(group_name, reportData);
+        const groupLabel = `Grup_${displayGroupName.replace(/\s+/g, '_')}`;
         const filename = generateFilename('PDF', `Bagi_Hasil_${groupLabel}`);
         const selectedMonthDate = new Date(year, month - 1, 1);
 
         try {
-            const filepath = await exportBagiHasilToPDF(reportData, filename, groupLabel, selectedMonthDate);
+            const filepath = await exportBagiHasilToPDF(reportData, filename, displayGroupName, selectedMonthDate);
 
             res.setHeader('Content-Type', getMimeType('PDF') || 'application/pdf');
             res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -1273,7 +1290,8 @@ const exportGroupInvestorPdf = async (req, res, next) => {
         const reportData = await getGroupFinancialReport(fakeReq, res, next);
         if (!reportData) return res.status(404).json({ success: false, message: 'Tidak ada data buku kas dalam grup ini' });
 
-        const groupLabel = group_name ? `Grup_${group_name.replace(/\s+/g, '_')}` : 'Grup_Gabungan';
+        const displayGroupName = resolveGroupExportDisplay(group_name, reportData);
+        const groupLabel = `Grup_${displayGroupName.replace(/\s+/g, '_')}`;
         const filename = generateFilename('PDF', `Laporan_Investor_${groupLabel}`);
         const selectedMonthDate = new Date(year, month - 1, 1);
 
@@ -1289,13 +1307,13 @@ const exportGroupInvestorPdf = async (req, res, next) => {
         const filepath = await exportInvestorReportToPDF(
             dataForPdf,
             filename,
-            group_name || 'GABUNGAN',
+            displayGroupName,
             selectedMonthDate,
             workingDays,
             {
                 printedBy: req.user?.name || req.user?.email || 'Owner',
-                branchCode: 'GABUNGAN',
-                branchName: group_name ? `Grup: ${group_name}` : 'Semua Buku Kas'
+                branchCode: displayGroupName,
+                branchName: displayGroupName === 'Semua Buku Kas' ? 'Semua Buku Kas' : `Grup: ${displayGroupName}`
             }
         );
 
@@ -1332,7 +1350,8 @@ const exportGroupInvestorImage = async (req, res, next) => {
         const reportData = await getGroupFinancialReport(fakeReq, res, next);
         if (!reportData) return res.status(404).json({ success: false, message: 'Tidak ada data buku kas dalam grup ini' });
 
-        const groupLabel = group_name ? `Grup_${group_name.replace(/\s+/g, '_')}` : 'Grup_Gabungan';
+        const displayGroupName = resolveGroupExportDisplay(group_name, reportData);
+        const groupLabel = `Grup_${displayGroupName.replace(/\s+/g, '_')}`;
         const filename = generateFilename('JPEG', `Laporan_Investor_${groupLabel}`);
         const pdfFilename = generateFilename('PDF', `Laporan_Investor_${groupLabel}`);
         const selectedMonthDate = new Date(year, month - 1, 1);
@@ -1349,13 +1368,13 @@ const exportGroupInvestorImage = async (req, res, next) => {
         const pdfPath = await exportInvestorReportToPDF(
             dataForPdf,
             pdfFilename,
-            group_name || 'GABUNGAN',
+            displayGroupName,
             selectedMonthDate,
             workingDays,
             {
                 printedBy: req.user?.name || req.user?.email || 'Owner',
-                branchCode: 'GABUNGAN',
-                branchName: group_name ? `Grup: ${group_name}` : 'Semua Buku Kas'
+                branchCode: displayGroupName,
+                branchName: displayGroupName === 'Semua Buku Kas' ? 'Semua Buku Kas' : `Grup: ${displayGroupName}`
             }
         );
 
