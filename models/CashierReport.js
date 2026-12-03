@@ -1879,7 +1879,7 @@ class CashierReport {
         [branchId, branchId]
       );
       const [branchOrderPmRows] = await conn.execute(
-        `SELECT pm.id, pm.name, pm.parent_id, pm.default_bank_account_id, ba.name as default_bank_account_name
+        `SELECT pm.id, pm.name, pm.parent_id, pm.is_dp_settlement, pm.default_bank_account_id, ba.name as default_bank_account_name
          FROM payment_methods pm
          LEFT JOIN bank_accounts ba ON pm.default_bank_account_id = ba.id
          WHERE (pm.branch_id = ? OR pm.branch_id IS NULL) AND pm.is_active = 1
@@ -3259,7 +3259,7 @@ class CashierReport {
         [branchId, branchId]
       );
       const [branchPaymentMethodRows] = await conn.execute(
-        `SELECT pm.id, pm.name, pm.parent_id, pm.default_bank_account_id, ba.name as default_bank_account_name
+        `SELECT pm.id, pm.name, pm.parent_id, pm.is_dp_settlement, pm.default_bank_account_id, ba.name as default_bank_account_name
          FROM payment_methods pm
          LEFT JOIN bank_accounts ba ON pm.default_bank_account_id = ba.id
          WHERE (pm.branch_id = ? OR pm.branch_id IS NULL) AND pm.is_active = 1
