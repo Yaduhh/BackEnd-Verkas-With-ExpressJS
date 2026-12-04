@@ -128,11 +128,9 @@ const parseJsonObjectSafe = (raw) => {
   }
 };
 
-const getEffectiveOmzetRowAmount = (item) => {
-  const appAmt = toNum(item.amount_app);
-  const cashierAmt = toNum(item.amount_cashier);
-  return cashierAmt > 0 ? cashierAmt : appAmt;
-};
+// Angka yang diakui = Inputan Kasir (Beepos). `amount_app` cuma pembanding,
+// jadi Beepos 0 tetap 0 — jangan fallback ke angka pihak ke-3.
+const getRecognizedOmzetRowAmount = (item) => toNum(item.amount_cashier);
 
 const stripUploadPath = (raw) => {
   if (!raw || typeof raw !== 'string') return '';
@@ -266,8 +264,8 @@ function computeReportDiff(prevSnapshot, nextSnapshot) {
     if (!ck) continue;
     const p = prevChannels.get(ck);
     const n = nextChannels.get(ck);
-    const pVal = p ? getEffectiveOmzetRowAmount(p) : 0;
-    const nVal = n ? getEffectiveOmzetRowAmount(n) : 0;
+    const pVal = p ? getRecognizedOmzetRowAmount(p) : 0;
+    const nVal = n ? getRecognizedOmzetRowAmount(n) : 0;
     const pApp = p ? toNum(p.amount_app) : 0;
     const nApp = n ? toNum(n.amount_app) : 0;
     const pNote = String(p?.notes || '');
@@ -506,7 +504,7 @@ class CashierReport {
                  COALESCE(
                    tid.pb1_amount,
                    CASE WHEN pm.is_taxable = 1
-                     THEN ROUND((CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE tid.amount_app END) * 10 / 110)
+                     THEN ROUND((tid.amount_cashier) * 10 / 110)
                      ELSE 0
                    END
                  )
@@ -540,8 +538,8 @@ class CashierReport {
       `SELECT
          COALESCE(croi.payment_method_id, 0) as payment_method_id,
          croi.channel_name,
-         COALESCE(SUM(CASE WHEN croi.amount_cashier > 0 THEN croi.amount_cashier ELSE croi.amount_app END), 0) as mtd_amount,
-         COALESCE(SUM(CASE WHEN cdr.report_date < ? THEN (CASE WHEN croi.amount_cashier > 0 THEN croi.amount_cashier ELSE croi.amount_app END) ELSE 0 END), 0) as prior_mtd_amount,
+         COALESCE(SUM(croi.amount_cashier), 0) as mtd_amount,
+         COALESCE(SUM(CASE WHEN cdr.report_date < ? THEN (croi.amount_cashier) ELSE 0 END), 0) as prior_mtd_amount,
          COALESCE(SUM(croi.pb1_amount), 0) as mtd_pb1
        FROM cashier_report_omzet_items croi
        JOIN cashier_daily_reports cdr ON croi.report_id = cdr.id
@@ -555,13 +553,13 @@ class CashierReport {
       `SELECT
          COALESCE(tid.payment_method_id, 0) as payment_method_id,
          COALESCE(pm.name, 'Lainnya') as channel_name,
-         COALESCE(SUM(CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE tid.amount_app END), 0) as mtd_amount,
-         COALESCE(SUM(CASE WHEN DATE(t.transaction_date) < ? THEN (CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE tid.amount_app END) ELSE 0 END), 0) as prior_mtd_amount,
+         COALESCE(SUM(tid.amount_cashier), 0) as mtd_amount,
+         COALESCE(SUM(CASE WHEN DATE(t.transaction_date) < ? THEN (tid.amount_cashier) ELSE 0 END), 0) as prior_mtd_amount,
          COALESCE(SUM(
            COALESCE(
              tid.pb1_amount,
              CASE WHEN pm.is_taxable = 1
-               THEN ROUND((CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE tid.amount_app END) * 10 / 110)
+               THEN ROUND((tid.amount_cashier) * 10 / 110)
                ELSE 0
              END
            )
@@ -2088,7 +2086,7 @@ class CashierReport {
       });
 
       const channelGross = round2(
-        omzetItems.reduce((sum, i) => sum + getEffectiveOmzetRowAmount(i), 0)
+        omzetItems.reduce((sum, i) => sum + getRecognizedOmzetRowAmount(i), 0)
       );
       const manualOmzetSalesCashier = toNullableNum(payload.omzet_sales_cashier);
       const omzetGross = channelGross > 0 ? channelGross : Math.max(0, manualOmzetSalesCashier || 0);
@@ -2108,14 +2106,14 @@ class CashierReport {
       // Derive endorse & admin pesanan totals either from detail rows or matching omzet item (including Admin Pesanan sub-methods)
       const endorseFromOmzet = omzetItems
         .filter((i) => i.channel_name.toLowerCase().includes('endorse') || i.channel_name.toLowerCase().includes('entertain'))
-        .reduce((s, i) => s + getEffectiveOmzetRowAmount(i), 0);
+        .reduce((s, i) => s + getRecognizedOmzetRowAmount(i), 0);
       const adminFromOmzet = omzetItems
         .filter((i) => {
           if (i.channel_name.toLowerCase().includes('admin pesanan')) return true;
           const dbPm = i.payment_method_id ? pmMap.get(Number(i.payment_method_id)) : null;
           return dbPm?.parent_id ? adminParentIds.has(Number(dbPm.parent_id)) : false;
         })
-        .reduce((s, i) => s + getEffectiveOmzetRowAmount(i), 0);
+        .reduce((s, i) => s + getRecognizedOmzetRowAmount(i), 0);
 
       const endorseTotal = entertainments.length > 0 ? entertainTotalFromRows : (toNum(payload.endorse_entertaint_total) || endorseFromOmzet);
       const adminPesananTotal = adminOrders.length > 0 ? adminPesananFromRows : (adminFromOmzet || toNum(payload.admin_pesanan_total));
@@ -2519,7 +2517,7 @@ class CashierReport {
             const useChannelPb1 = channelPb1Sum > 0 && pb1Amount === channelPb1Sum;
             for (let itemIdx = 0; itemIdx < omzetItems.length; itemIdx++) {
               const item = omzetItems[itemIdx];
-              const effectiveAmt = getEffectiveOmzetRowAmount(item);
+              const effectiveAmt = getRecognizedOmzetRowAmount(item);
               if (effectiveAmt <= 0 && item.amount_app <= 0 && item.amount_cashier <= 0) continue;
 
               const pm = await this.resolvePaymentMethodId(conn, branchId, item);
@@ -2528,8 +2526,9 @@ class CashierReport {
               // while actual cash/bank balance is already credited from dp_deposit on transfer date.
               const isDpChannel = Boolean(pm.is_dp_settlement);
               const bankId = isDpChannel ? null : (item.bank_account_id || pm.default_bank_account_id || null);
-              // Ensure BankAccount balance helper COALESCE(tid.amount_cashier, tid.amount_app, 0) receives positive nominal
-              const persistedCashier = item.amount_cashier > 0 ? item.amount_cashier : item.amount_app;
+              // Simpan Beepos apa adanya (0 tetap 0). Jangan fallback ke amount_app,
+              // karena detail transaksi & mutasi kas harus ikut angka yang diakui.
+              const persistedCashier = toNum(item.amount_cashier);
               // Avoid storing 0.00 across all rows when PB1 is set at summary level (pb1Amount > 0), so t.pb1 isn't shadowed
               const tidPb1 = useChannelPb1 ? item.pb1_amount : (pb1Amount > 0 ? null : 0);
 
@@ -2773,7 +2772,7 @@ class CashierReport {
     const effectiveChannelGross =
       channelGross !== null
         ? channelGross
-        : round2(omzetItems.reduce((s, i) => s + getEffectiveOmzetRowAmount(i), 0));
+        : round2(omzetItems.reduce((s, i) => s + getRecognizedOmzetRowAmount(i), 0));
 
     const shouldValidate =
       branchScRows.length > 0 &&
@@ -2793,7 +2792,7 @@ class CashierReport {
       if (effectiveChannelGross > 0) {
         for (let i = 0; i < omzetItems.length; i++) {
           const oi = omzetItems[i];
-          const targetAmt = getEffectiveOmzetRowAmount(oi);
+          const targetAmt = getRecognizedOmzetRowAmount(oi);
           if (targetAmt <= 0) continue;
 
           const srcAllocated = round2(
@@ -3979,7 +3978,7 @@ class CashierReport {
            DATE_FORMAT(cdr.report_date, '%Y-%m-%d') AS report_date_str,
            COALESCE(pm.name, croi.channel_name) AS channel_name,
            COALESCE(ba_pm.name, ba_croi.name) AS bank_account_name,
-           CASE WHEN croi.amount_cashier > 0 THEN croi.amount_cashier ELSE croi.amount_app END AS amount,
+           croi.amount_cashier AS amount,
            croi.notes
          FROM cashier_report_omzet_items croi
          INNER JOIN cashier_daily_reports cdr ON croi.report_id = cdr.id
@@ -3990,7 +3989,7 @@ class CashierReport {
            AND cdr.status != 'draft'
            AND DATE(cdr.report_date) <= ?
            AND pm.is_dp_settlement = 1
-           AND (CASE WHEN croi.amount_cashier > 0 THEN croi.amount_cashier ELSE croi.amount_app END) > 0
+           AND (croi.amount_cashier) > 0
          ORDER BY cdr.report_date ASC, croi.id ASC`,
         [branchId, cutoffDate]
       ),
@@ -4001,7 +4000,7 @@ class CashierReport {
            DATE_FORMAT(t.transaction_date, '%Y-%m-%d') AS report_date_str,
            pm.name AS channel_name,
            COALESCE(ba_pm.name, ba_tid.name) AS bank_account_name,
-           CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE tid.amount_app END AS amount,
+           tid.amount_cashier AS amount,
            t.note AS notes
          FROM transaction_income_details tid
          INNER JOIN transactions t ON tid.transaction_id = t.id
@@ -4013,7 +4012,7 @@ class CashierReport {
            AND (t.is_draft = false OR t.is_draft IS NULL)
            AND DATE(t.transaction_date) <= ?
            AND pm.is_dp_settlement = 1
-           AND (CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE tid.amount_app END) > 0
+           AND (tid.amount_cashier) > 0
            AND t.id NOT IN (
              SELECT omzet_transaction_id
              FROM cashier_daily_reports
