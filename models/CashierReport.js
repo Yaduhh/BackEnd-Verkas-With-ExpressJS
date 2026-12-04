@@ -3319,8 +3319,28 @@ class CashierReport {
           bankAccounts: branchBankRows,
           context: 'dp',
           allowKeywordFallback: true,
-          preferDirectBank: section === 'dp_deposit'
+          // Pakai method asli dari sumber (mis. "DP BCA CV Admin"), bukan dipaksa ke "TF ...".
+          preferDirectBank: false
         });
+        if (section === 'dp_deposit' && !dpResolved.bank_account_id) {
+          // Method DP biasanya nggak punya rekening default. Ambil rekening dari
+          // method transfer langsung supaya deposit tetap masuk ke rekening yang sama.
+          const directBankResolved = resolveOrderPaymentMethod({
+            rawPaymentMethodId: raw.dp_payment_method_id,
+            rawBankAccountId: raw.bank_account_id,
+            rawChannelText: raw.dp_channel,
+            paymentMethods: branchPaymentMethodRows,
+            bankAccounts: branchBankRows,
+            context: 'dp',
+            allowKeywordFallback: true,
+            preferDirectBank: true
+          });
+          dpResolved = {
+            ...dpResolved,
+            bank_account_id: directBankResolved.bank_account_id,
+            bank_account_name: directBankResolved.bank_account_name
+          };
+        }
         let settlementResolved = resolveOrderPaymentMethod({
           rawPaymentMethodId: raw.settlement_payment_method_id,
           rawBankAccountId: raw.settlement_bank_account_id,
