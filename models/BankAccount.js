@@ -704,6 +704,7 @@ class BankAccount {
         AND cro.order_section = 'dp_deposit'
         AND cdr.status != 'draft'
         AND ${DP_DEPOSIT_DEDUP_SQL}
+        AND (${DP_DEPOSIT_RECEIVED_SQL}) > 0
         ${cutoffDate ? `AND ${DP_DEPOSIT_DATE_SQL} >= ?` : ''}
         ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
     `;
@@ -962,6 +963,7 @@ class BankAccount {
         'income' as mutation_type,
         ${DP_DEPOSIT_RECEIVED_SQL} as amount,
         DATE_FORMAT(${DP_DEPOSIT_DATE_SQL}, '%Y-%m-%d') as date,
+        DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date,
         cdr.created_at,
         CONCAT(COALESCE(pm.name, cro.dp_channel, 'DP / Deposit'), ' (Deposit Outlet)') as category_name,
         CONCAT('DP ', COALESCE(cro.customer_name, '-'), CASE WHEN cro.planned_pickup_date IS NOT NULL THEN CONCAT(' (Ambil: ', DATE_FORMAT(cro.planned_pickup_date, '%d %b %Y'), ')') ELSE '' END) as description,
@@ -1314,24 +1316,58 @@ class BankAccount {
 
     let allMutations = [...txResults, ...tidResults, ...dpDepResults, ...ftResults, ...pctResults, ...pctTopupResults, ...pctTopupOutResults];
 
-    // Filter by type
+    // Filter by search (before type tab so stats cards reflect search + date range consistently)
+    const trimmedSearch = (search || '').trim().toLowerCase();
+    if (trimmedSearch !== '') {
+      allMutations = allMutations.filter(m => {
+        const cat = (m.category_name || '').toLowerCase();
+        const desc = (m.description || '').toLowerCase();
+        const user = (m.user_name || '').toLowerCase();
+        return cat.includes(trimmedSearch) || desc.includes(trimmedSearch) || user.includes(trimmedSearch);
+      });
+    }
+
+    // Compute stats cards breakdown:
+    // - When date range or search is active, stats reflect the filtered mutations (before type-tab filter).
+    // - When unfiltered, stats reflect all post-cut-off mutations (matching the synced balance ledger).
+    const hasFlowFilter = Boolean(startDate || endDate || trimmedSearch !== '');
+    const statsSourceMutations = hasFlowFilter
+      ? allMutations
+      : (cutoffDate ? allMutations.filter(m => !m.date || m.date >= cutoffDate) : allMutations);
+
+    let statsIncome = 0;
+    let statsIncomeCount = 0;
+    let statsExpense = 0;
+    let statsExpenseCount = 0;
+    let statsTransferIn = 0;
+    let statsTransferInCount = 0;
+    let statsTransferOut = 0;
+    let statsTransferOutCount = 0;
+
+    for (const m of statsSourceMutations) {
+      const amt = Number(m.amount || 0);
+      if (m.mutation_type === 'income') {
+        statsIncome += amt;
+        statsIncomeCount += 1;
+      } else if (m.mutation_type === 'expense') {
+        statsExpense += amt;
+        statsExpenseCount += 1;
+      } else if (m.mutation_type === 'transfer_in') {
+        statsTransferIn += amt;
+        statsTransferInCount += 1;
+      } else if (m.mutation_type === 'transfer_out') {
+        statsTransferOut += amt;
+        statsTransferOutCount += 1;
+      }
+    }
+
+    // Filter by type tab for the table rows
     if (type && type !== 'all') {
       if (type === 'transfer') {
         allMutations = allMutations.filter(m => m.mutation_type === 'transfer_in' || m.mutation_type === 'transfer_out');
       } else {
         allMutations = allMutations.filter(m => m.mutation_type === type);
       }
-    }
-
-    // Filter by search
-    if (search && search.trim() !== '') {
-      const q = search.trim().toLowerCase();
-      allMutations = allMutations.filter(m => {
-        const cat = (m.category_name || '').toLowerCase();
-        const desc = (m.description || '').toLowerCase();
-        const user = (m.user_name || '').toLowerCase();
-        return cat.includes(q) || desc.includes(q) || user.includes(q);
-      });
     }
 
     // Sort by date DESC, created_at DESC
@@ -1395,14 +1431,21 @@ class BankAccount {
         direct_income_count: directIncome.count,
         total_income_details: Number(incomeDetails.total),
         income_details_count: incomeDetails.count,
-        total_income: totalIncome,
-        total_expense: totalExpense,
-        expense_count: totalExpenseCount,
-        total_transfer_in: totalTransferIn,
-        transfer_in_count: totalTransferInCount,
-        total_transfer_out: totalTransferOut,
-        transfer_out_count: totalTransferOutCount,
-        net_transfer: totalTransferIn - totalTransferOut,
+        dp_deposit_count: Number(dpDeposits.count || 0),
+        income_count: statsIncomeCount,
+        total_income: hasFlowFilter ? statsIncome : totalIncome,
+        total_expense: hasFlowFilter ? statsExpense : totalExpense,
+        expense_count: hasFlowFilter ? statsExpenseCount : totalExpenseCount,
+        total_transfer_in: hasFlowFilter ? statsTransferIn : totalTransferIn,
+        transfer_in_count: hasFlowFilter ? statsTransferInCount : totalTransferInCount,
+        total_transfer_out: hasFlowFilter ? statsTransferOut : totalTransferOut,
+        transfer_out_count: hasFlowFilter ? statsTransferOutCount : totalTransferOutCount,
+        net_transfer: hasFlowFilter ? (statsTransferIn - statsTransferOut) : (totalTransferIn - totalTransferOut),
+        is_filtered: hasFlowFilter,
+        filtered_net_balance: (statsIncome + statsTransferIn) - (statsExpense + statsTransferOut),
+        balance_total_inflow: totalIncome + totalTransferIn,
+        balance_total_outflow: totalExpense + totalTransferOut,
+        balance_mutation_count: Number(directIncome.count || 0) + Number(incomeDetails.count || 0) + Number(dpDeposits.count || 0) + totalExpenseCount + totalTransferInCount + totalTransferOutCount,
         calculated_balance: calculatedBalance,
         current_balance: calculatedBalance,
         total_allocations: totalAllocations,
