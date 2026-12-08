@@ -81,6 +81,12 @@ const toNullableNum = (val) => {
 
 const round2 = (val) => Math.round((toNum(val) + Number.EPSILON) * 100) / 100;
 
+const truncateLogSummary = (text, maxLen = 500) => {
+  const str = String(text || '').trim();
+  if (str.length <= maxLen) return str;
+  return `${str.slice(0, Math.max(0, maxLen - 3))}...`;
+};
+
 const sanitizeDateOnly = (val) => {
   if (!val) return null;
   if (val instanceof Date) {
@@ -4664,15 +4670,21 @@ class CashierReport {
         dateStr
       });
 
+      const distinctMitraIds = Array.from(new Set(validatedEntries.map((item) => item.mitraId)));
+      const placeholders = distinctMitraIds.map(() => '?').join(',');
+      const [mitraRows] = await conn.execute(
+        `SELECT id, nama FROM mitra_piutang WHERE id IN (${placeholders}) AND branch_id = ? AND deleted_at IS NULL`,
+        [...distinctMitraIds, branchId]
+      );
+      const mitraById = new Map((mitraRows || []).map((m) => [Number(m.id), m]));
+
       const createdItems = [];
       const logSummaries = [];
+      let totalBatchAmount = 0;
+      let totalBatchRemaining = 0;
 
       for (const item of validatedEntries) {
-        const [mitraRows] = await conn.execute(
-          `SELECT id, nama FROM mitra_piutang WHERE id = ? AND branch_id = ? AND deleted_at IS NULL LIMIT 1`,
-          [item.mitraId, branchId]
-        );
-        const mitra = mitraRows[0];
+        const mitra = mitraById.get(item.mitraId);
         if (!mitra) {
           const err = new Error('Mitra Piutang tidak ditemukan di cabang ini.');
           err.statusCode = 404;
@@ -4713,6 +4725,8 @@ class CashierReport {
           transaction_id: omzetTxId || null,
           transaction_mitra_detail_id: tmdId
         });
+        totalBatchAmount = round2(totalBatchAmount + item.amount);
+        totalBatchRemaining = round2(totalBatchRemaining + item.remainingDebt);
         logSummaries.push(
           `Piutang Mitra "${mitra.nama}" ${formatCurrencySimple(item.amount)} (Sisa: ${formatCurrencySimple(item.remainingDebt)}${omzetTxId ? `, Omzet #${omzetTxId}` : ', menunggu Omzet'})`
         );
@@ -4722,10 +4736,11 @@ class CashierReport {
         await this._recalculateTransactionMitraSummary(conn, omzetTxId);
       }
 
-      const logText =
+      const fullLogText =
         createdItems.length === 1
           ? `Menambahkan ${logSummaries[0]}`
-          : `Menambahkan ${createdItems.length} Piutang Mitra: ${logSummaries.join('; ')}`;
+          : `Menambahkan ${createdItems.length} Piutang Mitra (Total ${formatCurrencySimple(totalBatchAmount)}, Sisa ${formatCurrencySimple(totalBatchRemaining)}): ${logSummaries.join('; ')}`;
+      const logSummaryText = truncateLogSummary(fullLogText);
 
       await conn.execute(
         `INSERT INTO cashier_report_logs (report_id, branch_id, report_date, user_id, user_name, user_role, action, summary, changes)
@@ -4737,8 +4752,8 @@ class CashierReport {
           user?.id || null,
           user?.name || user?.email || 'Admin',
           user?.role || 'admin',
-          logText,
-          JSON.stringify([{ field: 'piutang_items', label: 'Input Piutang Mitra', oldValue: null, newValue: logText }])
+          logSummaryText,
+          JSON.stringify([{ field: 'piutang_items', label: 'Input Piutang Mitra', oldValue: null, newValue: fullLogText }])
         ]
       );
 
@@ -4947,7 +4962,7 @@ class CashierReport {
           user?.id || null,
           user?.name || user?.email || 'Admin',
           user?.role || 'admin',
-          summary,
+          truncateLogSummary(summary),
           JSON.stringify([{ field: 'piutang_items', label: 'Edit Piutang Mitra', oldValue: formatCurrencySimple(existing.amount), newValue: summary }])
         ]
       );
@@ -5032,7 +5047,7 @@ class CashierReport {
           user?.id || null,
           user?.name || user?.email || 'Admin',
           user?.role || 'admin',
-          summary,
+          truncateLogSummary(summary),
           JSON.stringify([{ field: 'piutang_items', label: 'Hapus Piutang Mitra', oldValue: summary, newValue: null }])
         ]
       );
