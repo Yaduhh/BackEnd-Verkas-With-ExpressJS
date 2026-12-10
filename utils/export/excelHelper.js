@@ -109,6 +109,81 @@ function resolveCategoryKode(categoryName, categoryCode, note = '', type = '') {
     return type === 'income' ? 'IN' : 'OUT';
 }
 
+function toDateStr(val) {
+    if (!val) return '';
+    if (val instanceof Date) {
+        if (isNaN(val.getTime())) return '';
+        const y = val.getFullYear();
+        const m = String(val.getMonth() + 1).padStart(2, '0');
+        const d = String(val.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+    }
+    const str = String(val).trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+        return str.slice(0, 10);
+    }
+    const d = new Date(str);
+    if (!isNaN(d.getTime())) {
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+    }
+    return str.split('T')[0].split(' ')[0];
+}
+
+function computeKasRowAmounts(item) {
+    const refundAmt = Math.abs(parseFloat(item.total_refund || 0));
+    const futureRef = Math.abs(parseFloat(item.future_refund || 0));
+    const pb1Val = parseFloat(item.pb1 || 0);
+
+    if (item.is_expense_retur) {
+        return {
+            drVal: null,
+            crVal: null,
+            refVal: Math.abs(parseFloat(item.amount || 0)) + futureRef + pb1Val
+        };
+    }
+
+    if (item.is_past_expense_refund) {
+        return {
+            drVal: null,
+            crVal: null,
+            refVal: Math.abs(parseFloat(item.amount || 0))
+        };
+    }
+
+    if (item.is_past_income_refund) {
+        return {
+            drVal: null,
+            crVal: Math.abs(parseFloat(item.amount || 0)),
+            refVal: null
+        };
+    }
+
+    if (item.type === 'income') {
+        const rawIncome = Math.abs(parseFloat(item.amount || 0)) + futureRef;
+        const effRemDebt = Math.max(0, parseFloat(item.effective_remaining_debt || 0));
+        return {
+            drVal: Math.max(0, rawIncome - pb1Val - effRemDebt),
+            crVal: null,
+            refVal: null
+        };
+    }
+
+    const isExpDebt = item.is_debt_payment === true || item.is_debt_payment === 1 || item.is_debt_payment === '1';
+    const netExpense = (isExpDebt
+        ? Math.abs(parseFloat(item.paid_amount || 0))
+        : (Math.abs(parseFloat(item.amount || 0)) + futureRef)) + pb1Val;
+    const inPeriodRefund = Math.max(0, refundAmt - futureRef);
+
+    return {
+        drVal: null,
+        crVal: inPeriodRefund > 0 ? (netExpense + inPeriodRefund) : netExpense,
+        refVal: inPeriodRefund > 0 ? inPeriodRefund : null
+    };
+}
+
 // Export Kas Berjalan / Kertas Kerja transactions to Excel
 async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName = 'OUTLET', options = {}) {
     const workbook = new ExcelJS.Workbook();
@@ -119,17 +194,65 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
         views: [{ showGridLines: true }]
     });
 
-    // Setup Columns (Col A is left margin, B..H are the 7 table columns)
-    worksheet.columns = [
-        { key: 'margin', width: 3 },
-        { key: 'tgl', width: 8 },
-        { key: 'kode', width: 12 },
-        { key: 'keterangan', width: 44 },
-        { key: 'dr', width: 22 },
-        { key: 'cr', width: 22 },
-        { key: 'refund', width: 18 },
-        { key: 'saldo', width: 24 }
-    ];
+    const showBranchCol = Boolean(options.showBranchColumn);
+
+    const cols = showBranchCol
+        ? {
+            tgl: 2,
+            buku: 3,
+            kode: 4,
+            ket: 5,
+            dr: 6,
+            cr: 7,
+            ref: 8,
+            saldo: 9,
+            drLetter: 'F',
+            crLetter: 'G',
+            refLetter: 'H',
+            saldoLetter: 'I',
+            totalMergeEnd: 'E',
+            maxCol: 9
+        }
+        : {
+            tgl: 2,
+            buku: null,
+            kode: 3,
+            ket: 4,
+            dr: 5,
+            cr: 6,
+            ref: 7,
+            saldo: 8,
+            drLetter: 'E',
+            crLetter: 'F',
+            refLetter: 'G',
+            saldoLetter: 'H',
+            totalMergeEnd: 'D',
+            maxCol: 8
+        };
+
+    // Setup Columns (Col A is left margin; B..H or B..I are table columns)
+    worksheet.columns = showBranchCol
+        ? [
+            { key: 'margin', width: 3 },
+            { key: 'tgl', width: 8 },
+            { key: 'buku', width: 18 },
+            { key: 'kode', width: 12 },
+            { key: 'keterangan', width: 44 },
+            { key: 'dr', width: 22 },
+            { key: 'cr', width: 22 },
+            { key: 'refund', width: 18 },
+            { key: 'saldo', width: 24 }
+        ]
+        : [
+            { key: 'margin', width: 3 },
+            { key: 'tgl', width: 8 },
+            { key: 'kode', width: 12 },
+            { key: 'keterangan', width: 44 },
+            { key: 'dr', width: 22 },
+            { key: 'cr', width: 22 },
+            { key: 'refund', width: 18 },
+            { key: 'saldo', width: 24 }
+        ];
 
     const fontName = 'Times New Roman';
     const thinBorder = {
@@ -151,15 +274,15 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
         .filter(item => {
             // Skip duplicate repayment notification rows from the same period if parent exists
             if (item.parent_transaction_id && options.fromDate && item.parent_transaction_date) {
-                const parentDateStr = String(item.parent_transaction_date).split('T')[0];
-                const fromDateStr = String(options.fromDate).split('T')[0];
-                if (parentDateStr >= fromDateStr) return false;
+                const parentDateStr = toDateStr(item.parent_transaction_date);
+                const fromDateStr = toDateStr(options.fromDate);
+                if (parentDateStr && fromDateStr && parentDateStr >= fromDateStr) return false;
             }
             return true;
         })
         .sort((a, b) => {
-            const dateStrA = String(a.transaction_date || '').split('T')[0];
-            const dateStrB = String(b.transaction_date || '').split('T')[0];
+            const dateStrA = toDateStr(a.transaction_date);
+            const dateStrB = toDateStr(b.transaction_date);
             if (dateStrA !== dateStrB) {
                 return dateStrA.localeCompare(dateStrB);
             }
@@ -183,7 +306,7 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
 
     // Top Metadata Block (Rows 1 - 4)
     const metaRows = [
-        { label: 'NAMA OUTLET', value: `: ${outletLabel}`, boldValue: false, highlight: false },
+        { label: showBranchCol ? 'NAMA GRUP' : 'NAMA OUTLET', value: `: ${outletLabel}`, boldValue: false, highlight: false },
         { label: 'NAMA LAMPIRAN', value: ': KERTAS KERJA', boldValue: false, highlight: false },
         { label: 'TANGGAL', value: `: ${periodText}`, boldValue: false, highlight: false },
         { label: 'NAMA KAS', value: `: ${kasLabel}`, boldValue: true, highlight: true }
@@ -208,6 +331,9 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
             worksheet.getCell(`B${r}`).fill = roseFill;
             worksheet.getCell(`C${r}`).fill = roseFill;
             worksheet.getCell(`D${r}`).fill = roseFill;
+            if (showBranchCol) {
+                worksheet.getCell(`E${r}`).fill = roseFill;
+            }
         }
     });
 
@@ -217,13 +343,14 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
     headerRow.height = 24;
 
     const headers = [
-        { col: 2, text: 'TGL', isRefund: false },
-        { col: 3, text: 'Kode', isRefund: false },
-        { col: 4, text: 'Keterangan', isRefund: false },
-        { col: 5, text: 'Dr', isRefund: false },
-        { col: 6, text: 'Cr', isRefund: false },
-        { col: 7, text: 'REFUND', isRefund: true },
-        { col: 8, text: 'Saldo', isRefund: false }
+        { col: cols.tgl, text: 'TGL', isRefund: false },
+        ...(showBranchCol ? [{ col: cols.buku, text: 'Buku Kas', isRefund: false }] : []),
+        { col: cols.kode, text: 'Kode', isRefund: false },
+        { col: cols.ket, text: 'Keterangan', isRefund: false },
+        { col: cols.dr, text: 'Dr', isRefund: false },
+        { col: cols.cr, text: 'Cr', isRefund: false },
+        { col: cols.ref, text: 'REFUND', isRefund: true },
+        { col: cols.saldo, text: 'Saldo', isRefund: false }
     ];
 
     headers.forEach(h => {
@@ -245,6 +372,9 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
     // Data Rows (Row 6+)
     let currentRow = 6;
     let runningSaldo = 0;
+    let totalDr = 0;
+    let totalCr = 0;
+    let totalRef = 0;
     const firstDataRow = currentRow;
 
     sortedItems.forEach((item, index) => {
@@ -253,16 +383,11 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
 
         // Parse 2-digit day (TGL)
         let dayStr = '01';
-        if (item.transaction_date) {
-            const s = String(item.transaction_date).split('T')[0];
-            const parts = s.split('-');
+        const txDateStr = toDateStr(item.transaction_date);
+        if (txDateStr) {
+            const parts = txDateStr.split('-');
             if (parts.length === 3) {
                 dayStr = String(parseInt(parts[2], 10)).padStart(2, '0');
-            } else {
-                const d = new Date(item.transaction_date);
-                if (!isNaN(d.getTime())) {
-                    dayStr = String(d.getDate()).padStart(2, '0');
-                }
             }
         }
 
@@ -274,56 +399,49 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
             else keterangan = sanitizeText(item.category_name || '-');
         }
 
-        const isIncome = item.type === 'income';
-        const refundAmt = Math.abs(parseFloat(item.total_refund || 0));
-        const futureRef = Math.abs(parseFloat(item.future_refund || 0));
-
-        let drVal = null;
-        let crVal = null;
-        let refVal = refundAmt > 0 ? refundAmt : null;
-
-        if (isIncome) {
-            const isMainDebt = (item.is_debt_payment === true || item.is_debt_payment === 1 || item.is_debt_payment === '1') && !item.parent_transaction_id;
-            const rawIncome = isMainDebt && item.paid_amount !== undefined && item.paid_amount !== null
-                ? parseFloat(item.paid_amount || 0)
-                : (Math.abs(parseFloat(item.amount || 0)) + futureRef);
-            const pb1Val = parseFloat(item.pb1 || 0);
-            drVal = Math.max(0, rawIncome - pb1Val);
-        } else {
-            const netExpense = Math.abs(parseFloat(item.amount || 0)) + futureRef;
-            // If there is a refund on this expense, Cr shows original gross expense and REFUND column shows the refund amount
-            crVal = refundAmt > 0 ? (netExpense + refundAmt) : netExpense;
-        }
+        const { drVal, crVal, refVal } = computeKasRowAmounts(item);
 
         const drNum = drVal !== null ? drVal : 0;
         const crNum = crVal !== null ? crVal : 0;
         const refNum = refVal !== null ? refVal : 0;
+        totalDr += drNum;
+        totalCr += crNum;
+        totalRef += refNum;
         runningSaldo += (drNum - crNum + refNum);
 
-        // Col B: TGL
-        const cTgl = row.getCell(2);
+        // Col TGL
+        const cTgl = row.getCell(cols.tgl);
         cTgl.value = dayStr;
         cTgl.numFmt = '@';
         cTgl.font = { name: fontName, size: 10, color: { argb: 'FF000000' } };
         cTgl.alignment = { horizontal: 'center', vertical: 'middle' };
         cTgl.border = thinBorder;
 
-        // Col C: Kode
-        const cKode = row.getCell(3);
+        // Col Buku Kas (multi-branch / group only)
+        if (showBranchCol) {
+            const cBuku = row.getCell(cols.buku);
+            cBuku.value = sanitizeText(item.branch_name || '-');
+            cBuku.font = { name: fontName, size: 10, color: { argb: 'FF000000' } };
+            cBuku.alignment = { horizontal: 'left', vertical: 'middle' };
+            cBuku.border = thinBorder;
+        }
+
+        // Col Kode
+        const cKode = row.getCell(cols.kode);
         cKode.value = kode;
         cKode.font = { name: fontName, size: 10, color: { argb: 'FF000000' } };
         cKode.alignment = { horizontal: 'center', vertical: 'middle' };
         cKode.border = thinBorder;
 
-        // Col D: Keterangan
-        const cKet = row.getCell(4);
+        // Col Keterangan
+        const cKet = row.getCell(cols.ket);
         cKet.value = keterangan;
         cKet.font = { name: fontName, size: 10, color: { argb: 'FF000000' } };
         cKet.alignment = { horizontal: 'left', vertical: 'middle' };
         cKet.border = thinBorder;
 
-        // Col E: Dr
-        const cDr = row.getCell(5);
+        // Col Dr
+        const cDr = row.getCell(cols.dr);
         if (drVal !== null) {
             cDr.value = drVal;
             cDr.numFmt = accountingFmt;
@@ -332,8 +450,8 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
         cDr.alignment = { horizontal: 'right', vertical: 'middle' };
         cDr.border = thinBorder;
 
-        // Col F: Cr
-        const cCr = row.getCell(6);
+        // Col Cr
+        const cCr = row.getCell(cols.cr);
         if (crVal !== null) {
             cCr.value = crVal;
             cCr.numFmt = accountingFmt;
@@ -342,8 +460,8 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
         cCr.alignment = { horizontal: 'right', vertical: 'middle' };
         cCr.border = thinBorder;
 
-        // Col G: REFUND
-        const cRef = row.getCell(7);
+        // Col REFUND
+        const cRef = row.getCell(cols.ref);
         if (refVal !== null) {
             cRef.value = refVal;
             cRef.numFmt = accountingFmt;
@@ -352,11 +470,11 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
         cRef.alignment = { horizontal: 'right', vertical: 'middle' };
         cRef.border = thinBorder;
 
-        // Col H: Saldo (Running Balance with live Excel formula)
-        const cSaldo = row.getCell(8);
+        // Col Saldo (Running Balance with live Excel formula)
+        const cSaldo = row.getCell(cols.saldo);
         const formulaStr = index === 0
-            ? `E${currentRow}-F${currentRow}+G${currentRow}`
-            : `H${currentRow - 1}+E${currentRow}-F${currentRow}+G${currentRow}`;
+            ? `${cols.drLetter}${currentRow}-${cols.crLetter}${currentRow}+${cols.refLetter}${currentRow}`
+            : `${cols.saldoLetter}${currentRow - 1}+${cols.drLetter}${currentRow}-${cols.crLetter}${currentRow}+${cols.refLetter}${currentRow}`;
         cSaldo.value = { formula: formulaStr, result: runningSaldo };
         cSaldo.numFmt = accountingFmt;
         cSaldo.font = { name: fontName, size: 10, color: { argb: 'FF000000' } };
@@ -372,55 +490,37 @@ async function exportToExcel(data, filename, title = 'KERTAS KERJA', branchName 
         const totalRow = worksheet.getRow(currentRow);
         totalRow.height = 21;
 
-        worksheet.mergeCells(`B${currentRow}:D${currentRow}`);
+        worksheet.mergeCells(`B${currentRow}:${cols.totalMergeEnd}${currentRow}`);
         const cTotalLabel = totalRow.getCell(2);
         cTotalLabel.value = 'TOTAL';
         cTotalLabel.font = { name: fontName, size: 10, bold: true, color: { argb: 'FF000000' } };
         cTotalLabel.alignment = { horizontal: 'center', vertical: 'middle' };
 
-        const totalDr = sortedItems.reduce((s, it) => {
-            if (it.type !== 'income') return s;
-            const isMainDebt = (it.is_debt_payment === true || it.is_debt_payment === 1 || it.is_debt_payment === '1') && !it.parent_transaction_id;
-            const rawInc = isMainDebt && it.paid_amount !== undefined && it.paid_amount !== null
-                ? parseFloat(it.paid_amount || 0)
-                : (Math.abs(parseFloat(it.amount || 0)) + Math.abs(parseFloat(it.future_refund || 0)));
-            return s + Math.max(0, rawInc - parseFloat(it.pb1 || 0));
-        }, 0);
-
-        const totalCr = sortedItems.reduce((s, it) => {
-            if (it.type === 'income') return s;
-            const netExp = Math.abs(parseFloat(it.amount || 0)) + Math.abs(parseFloat(it.future_refund || 0));
-            const ref = Math.abs(parseFloat(it.total_refund || 0));
-            return s + (ref > 0 ? netExp + ref : netExp);
-        }, 0);
-
-        const totalRef = sortedItems.reduce((s, it) => s + Math.abs(parseFloat(it.total_refund || 0)), 0);
-
-        const cTotDr = totalRow.getCell(5);
-        cTotDr.value = { formula: `SUM(E${firstDataRow}:E${lastDataRow})`, result: totalDr };
+        const cTotDr = totalRow.getCell(cols.dr);
+        cTotDr.value = { formula: `SUM(${cols.drLetter}${firstDataRow}:${cols.drLetter}${lastDataRow})`, result: totalDr };
         cTotDr.numFmt = accountingFmt;
         cTotDr.font = { name: fontName, size: 10, bold: true, color: { argb: 'FF000000' } };
         cTotDr.alignment = { horizontal: 'right', vertical: 'middle' };
 
-        const cTotCr = totalRow.getCell(6);
-        cTotCr.value = { formula: `SUM(F${firstDataRow}:F${lastDataRow})`, result: totalCr };
+        const cTotCr = totalRow.getCell(cols.cr);
+        cTotCr.value = { formula: `SUM(${cols.crLetter}${firstDataRow}:${cols.crLetter}${lastDataRow})`, result: totalCr };
         cTotCr.numFmt = accountingFmt;
         cTotCr.font = { name: fontName, size: 10, bold: true, color: { argb: 'FF000000' } };
         cTotCr.alignment = { horizontal: 'right', vertical: 'middle' };
 
-        const cTotRef = totalRow.getCell(7);
-        cTotRef.value = { formula: `SUM(G${firstDataRow}:G${lastDataRow})`, result: totalRef };
+        const cTotRef = totalRow.getCell(cols.ref);
+        cTotRef.value = { formula: `SUM(${cols.refLetter}${firstDataRow}:${cols.refLetter}${lastDataRow})`, result: totalRef };
         cTotRef.numFmt = accountingFmt;
         cTotRef.font = { name: fontName, size: 10, bold: true, color: { argb: 'FF000000' } };
         cTotRef.alignment = { horizontal: 'right', vertical: 'middle' };
 
-        const cTotSaldo = totalRow.getCell(8);
-        cTotSaldo.value = { formula: `E${currentRow}-F${currentRow}+G${currentRow}`, result: runningSaldo };
+        const cTotSaldo = totalRow.getCell(cols.saldo);
+        cTotSaldo.value = { formula: `${cols.drLetter}${currentRow}-${cols.crLetter}${currentRow}+${cols.refLetter}${currentRow}`, result: runningSaldo };
         cTotSaldo.numFmt = accountingFmt;
         cTotSaldo.font = { name: fontName, size: 10, bold: true, color: { argb: 'FF000000' } };
         cTotSaldo.alignment = { horizontal: 'right', vertical: 'middle' };
 
-        for (let col = 2; col <= 8; col++) {
+        for (let col = 2; col <= cols.maxCol; col++) {
             totalRow.getCell(col).border = thinBorder;
         }
     }

@@ -112,6 +112,81 @@ function sanitizeKasText(text) {
         .trim();
 }
 
+function toPdfDateStr(val) {
+    if (!val) return '';
+    if (val instanceof Date) {
+        if (isNaN(val.getTime())) return '';
+        const y = val.getFullYear();
+        const m = String(val.getMonth() + 1).padStart(2, '0');
+        const d = String(val.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+    }
+    const str = String(val).trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+        return str.slice(0, 10);
+    }
+    const d = new Date(str);
+    if (!isNaN(d.getTime())) {
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+    }
+    return str.split('T')[0].split(' ')[0];
+}
+
+function computePdfKasRowAmounts(item) {
+    const refundAmt = Math.abs(parseFloat(item.total_refund || 0));
+    const futureRef = Math.abs(parseFloat(item.future_refund || 0));
+    const pb1Val = parseFloat(item.pb1 || 0);
+
+    if (item.is_expense_retur) {
+        return {
+            drVal: null,
+            crVal: null,
+            refVal: Math.abs(parseFloat(item.amount || 0)) + futureRef + pb1Val
+        };
+    }
+
+    if (item.is_past_expense_refund) {
+        return {
+            drVal: null,
+            crVal: null,
+            refVal: Math.abs(parseFloat(item.amount || 0))
+        };
+    }
+
+    if (item.is_past_income_refund) {
+        return {
+            drVal: null,
+            crVal: Math.abs(parseFloat(item.amount || 0)),
+            refVal: null
+        };
+    }
+
+    if (item.type === 'income') {
+        const rawIncome = Math.abs(parseFloat(item.amount || 0)) + futureRef;
+        const effRemDebt = Math.max(0, parseFloat(item.effective_remaining_debt || 0));
+        return {
+            drVal: Math.max(0, rawIncome - pb1Val - effRemDebt),
+            crVal: null,
+            refVal: null
+        };
+    }
+
+    const isExpDebt = item.is_debt_payment === true || item.is_debt_payment === 1 || item.is_debt_payment === '1';
+    const netExpense = (isExpDebt
+        ? Math.abs(parseFloat(item.paid_amount || 0))
+        : (Math.abs(parseFloat(item.amount || 0)) + futureRef)) + pb1Val;
+    const inPeriodRefund = Math.max(0, refundAmt - futureRef);
+
+    return {
+        drVal: null,
+        crVal: inPeriodRefund > 0 ? (netExpense + inPeriodRefund) : netExpense,
+        refVal: inPeriodRefund > 0 ? inPeriodRefund : null
+    };
+}
+
 // Export Kas Berjalan / Kertas Kerja to PDF (Matching Excel Kertas Kerja Format)
 async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 'OUTLET', options = {}) {
     const filepath = path.join(EXPORTS_DIR, filename);
@@ -137,40 +212,58 @@ async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 
     const fontRegular = 'Times-Roman';
     const fontBold = 'Times-Bold';
     const roseColor = '#DFA7A6';
+    const showBranchCol = Boolean(options.showBranchColumn);
 
-    // Column widths (total = 547.28, tgl + kode = 96pt so metadata labels fit cleanly before xKet)
-    const colWidths = {
-        tgl: 38,
-        kode: 58,
-        ket: 143.28,
-        dr: 80,
-        cr: 80,
-        refund: 66,
-        saldo: 82
-    };
+    // Column widths (total = 547.28)
+    const colWidths = showBranchCol
+        ? {
+            tgl: 32,
+            buku: 66,
+            kode: 42,
+            ket: 119.28,
+            dr: 76,
+            cr: 76,
+            refund: 60,
+            saldo: 76
+        }
+        : {
+            tgl: 38,
+            buku: 0,
+            kode: 58,
+            ket: 143.28,
+            dr: 80,
+            cr: 80,
+            refund: 66,
+            saldo: 82
+        };
 
     const xTgl = margin;
-    const xKode = xTgl + colWidths.tgl;
+    const xBuku = xTgl + colWidths.tgl;
+    const xKode = xBuku + colWidths.buku;
     const xKet = xKode + colWidths.kode;
     const xDr = xKet + colWidths.ket;
     const xCr = xDr + colWidths.dr;
     const xRef = xCr + colWidths.cr;
     const xSaldo = xRef + colWidths.refund;
 
+    const colDividers = showBranchCol
+        ? [xBuku, xKode, xKet, xDr, xCr, xRef, xSaldo]
+        : [xKode, xKet, xDr, xCr, xRef, xSaldo];
+
     // Filter & sort transactions chronologically (01 -> 31, income/Omzet first on each day)
     const rawItems = Array.isArray(data) ? [...data] : [];
     const sortedItems = rawItems
         .filter(item => {
             if (item.parent_transaction_id && options.fromDate && item.parent_transaction_date) {
-                const parentDateStr = String(item.parent_transaction_date).split('T')[0];
-                const fromDateStr = String(options.fromDate).split('T')[0];
-                if (parentDateStr >= fromDateStr) return false;
+                const parentDateStr = toPdfDateStr(item.parent_transaction_date);
+                const fromDateStr = toPdfDateStr(options.fromDate);
+                if (parentDateStr && fromDateStr && parentDateStr >= fromDateStr) return false;
             }
             return true;
         })
         .sort((a, b) => {
-            const dateStrA = String(a.transaction_date || '').split('T')[0];
-            const dateStrB = String(b.transaction_date || '').split('T')[0];
+            const dateStrA = toPdfDateStr(a.transaction_date);
+            const dateStrB = toPdfDateStr(b.transaction_date);
             if (dateStrA !== dateStrB) {
                 return dateStrA.localeCompare(dateStrB);
             }
@@ -212,14 +305,14 @@ async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 
 
     // Top Metadata Block (Rows 1 - 4)
     const metaRows = [
-        { label: 'NAMA OUTLET', value: `: ${outletLabel}`, boldVal: false, highlight: false },
+        { label: showBranchCol ? 'NAMA GRUP' : 'NAMA OUTLET', value: `: ${outletLabel}`, boldVal: false, highlight: false },
         { label: 'NAMA LAMPIRAN', value: ': KERTAS KERJA', boldVal: false, highlight: false },
         { label: 'TANGGAL', value: `: ${periodText}`, boldVal: false, highlight: false },
         { label: 'NAMA KAS', value: `: ${kasLabel}`, boldVal: true, highlight: true }
     ];
 
     const metaRowHeight = 16;
-    const highlightWidth = colWidths.tgl + colWidths.kode + colWidths.ket;
+    const highlightWidth = xDr - margin;
 
     metaRows.forEach(meta => {
         if (meta.highlight) {
@@ -227,7 +320,7 @@ async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 
         }
         const textY = y + (meta.highlight ? 4 : 3);
         doc.font(fontBold).fontSize(9).fillColor('#000000');
-        doc.text(meta.label, xTgl + 2, textY, { width: colWidths.tgl + colWidths.kode - 4, lineBreak: false });
+        doc.text(meta.label, xTgl + 2, textY, { width: colWidths.tgl + colWidths.buku + colWidths.kode - 4, lineBreak: false });
 
         doc.font(meta.boldVal ? fontBold : fontRegular).fontSize(9).fillColor('#000000');
         doc.text(meta.value, xKet + 2, textY, { width: contentWidth - (xKet - margin) - 2, lineBreak: false });
@@ -245,13 +338,16 @@ async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 
 
         // Outer border & column dividers
         doc.strokeColor('#000000').lineWidth(0.6).rect(margin, curY, contentWidth, tableHeaderHeight).stroke();
-        [xKode, xKet, xDr, xCr, xRef, xSaldo].forEach(xPos => {
+        colDividers.forEach(xPos => {
             doc.moveTo(xPos, curY).lineTo(xPos, curY + tableHeaderHeight).stroke();
         });
 
         const textY = curY + 6.5;
         doc.font(fontBold).fontSize(9).fillColor('#000000');
         doc.text('TGL', xTgl, textY, { width: colWidths.tgl, align: 'center', lineBreak: false });
+        if (showBranchCol) {
+            doc.text('Buku Kas', xBuku, textY, { width: colWidths.buku, align: 'center', lineBreak: false });
+        }
         doc.text('Kode', xKode, textY, { width: colWidths.kode, align: 'center', lineBreak: false });
         doc.text('Keterangan', xKet, textY, { width: colWidths.ket, align: 'center', lineBreak: false });
         doc.text('Dr', xDr, textY, { width: colWidths.dr, align: 'center', lineBreak: false });
@@ -275,16 +371,11 @@ async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 
 
     sortedItems.forEach((item) => {
         let dayStr = '01';
-        if (item.transaction_date) {
-            const s = String(item.transaction_date).split('T')[0];
-            const parts = s.split('-');
+        const txDateStr = toPdfDateStr(item.transaction_date);
+        if (txDateStr) {
+            const parts = txDateStr.split('-');
             if (parts.length === 3) {
                 dayStr = String(parseInt(parts[2], 10)).padStart(2, '0');
-            } else {
-                const d = new Date(item.transaction_date);
-                if (!isNaN(d.getTime())) {
-                    dayStr = String(d.getDate()).padStart(2, '0');
-                }
             }
         }
 
@@ -296,25 +387,8 @@ async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 
             else keterangan = sanitizeKasText(item.category_name || '-');
         }
 
-        const isIncome = item.type === 'income';
-        const refundAmt = Math.abs(parseFloat(item.total_refund || 0));
-        const futureRef = Math.abs(parseFloat(item.future_refund || 0));
-
-        let drVal = null;
-        let crVal = null;
-        let refVal = refundAmt > 0 ? refundAmt : null;
-
-        if (isIncome) {
-            const isMainDebt = (item.is_debt_payment === true || item.is_debt_payment === 1 || item.is_debt_payment === '1') && !item.parent_transaction_id;
-            const rawIncome = isMainDebt && item.paid_amount !== undefined && item.paid_amount !== null
-                ? parseFloat(item.paid_amount || 0)
-                : (Math.abs(parseFloat(item.amount || 0)) + futureRef);
-            const pb1Val = parseFloat(item.pb1 || 0);
-            drVal = Math.max(0, rawIncome - pb1Val);
-        } else {
-            const netExpense = Math.abs(parseFloat(item.amount || 0)) + futureRef;
-            crVal = refundAmt > 0 ? (netExpense + refundAmt) : netExpense;
-        }
+        const bukuStr = showBranchCol ? sanitizeKasText(item.branch_name || '-') : '';
+        const { drVal, crVal, refVal } = computePdfKasRowAmounts(item);
 
         const drNum = drVal !== null ? drVal : 0;
         const crNum = crVal !== null ? crVal : 0;
@@ -327,7 +401,8 @@ async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 
 
         doc.font(fontRegular).fontSize(8.5);
         const ketHeight = doc.heightOfString(keterangan, { width: colWidths.ket - 8 });
-        const rowHeight = Math.max(17, ketHeight + 6);
+        const bukuHeight = showBranchCol ? doc.heightOfString(bukuStr, { width: colWidths.buku - 6 }) : 0;
+        const rowHeight = Math.max(17, ketHeight + 6, bukuHeight + 6);
 
         if (y + rowHeight > pageHeight - margin - 20) {
             doc.addPage();
@@ -337,7 +412,7 @@ async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 
 
         // Draw row borders and vertical column lines
         doc.strokeColor('#000000').lineWidth(0.5).rect(margin, y, contentWidth, rowHeight).stroke();
-        [xKode, xKet, xDr, xCr, xRef, xSaldo].forEach(xPos => {
+        colDividers.forEach(xPos => {
             doc.moveTo(xPos, y).lineTo(xPos, y + rowHeight).stroke();
         });
 
@@ -346,6 +421,10 @@ async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 
 
         doc.font(fontRegular).fontSize(8.5).fillColor('#000000');
         doc.text(dayStr, xTgl, textY, { width: colWidths.tgl, align: 'center', lineBreak: false });
+        if (showBranchCol) {
+            const bukuTextY = y + Math.max(3.5, (rowHeight - bukuHeight) / 2);
+            doc.text(bukuStr, xBuku + 3, bukuTextY, { width: colWidths.buku - 6, align: 'left' });
+        }
         doc.text(kode, xKode, textY, { width: colWidths.kode, align: 'center', lineBreak: false });
         doc.text(keterangan, xKet + 4, ketTextY, { width: colWidths.ket - 8, align: 'left' });
 
@@ -373,7 +452,7 @@ async function exportToPDF(data, filename, title = 'KERTAS KERJA', branchName = 
 
         const textY = y + 5.5;
         doc.font(fontBold).fontSize(9).fillColor('#000000');
-        doc.text('TOTAL', xTgl, textY, { width: colWidths.tgl + colWidths.kode + colWidths.ket, align: 'center', lineBreak: false });
+        doc.text('TOTAL', xTgl, textY, { width: xDr - margin, align: 'center', lineBreak: false });
 
         drawAccountingCell(totalDr, xDr, textY, colWidths.dr, true);
         drawAccountingCell(totalCr, xCr, textY, colWidths.cr, true);
