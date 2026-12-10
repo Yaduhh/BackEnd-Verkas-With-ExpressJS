@@ -6,6 +6,7 @@ const { query } = require('../config/database');
 const { parseOrderExcelPreview, buildOrderExcelTemplate } = require('../services/cashierOrderExcelService');
 const { buildCashierReportExcelBuffer } = require('../services/cashierReportExportExcelService');
 const { buildCashierReportImageBuffer } = require('../services/cashierReportExportImageService');
+const cashierRealtime = require('../services/cashierRealtimeService');
 
 const REVIEWER_ROLES = new Set(['admin', 'owner', 'co-owner', 'master']);
 
@@ -196,6 +197,15 @@ const cashierReportController = {
 
       const fullData = await CashierReport.getDailyReport(branchId, dateOnly);
 
+      cashierRealtime.broadcastReportSaved(branchId, dateOnly, {
+        savedBy: {
+          id: req.user.id,
+          name: req.user.name || req.user.email || 'User',
+          role: req.user.role
+        },
+        report: fullData
+      });
+
       return res.json({
         success: true,
         message: savedSnapshot.report?.omzet_transaction_id
@@ -205,7 +215,11 @@ const cashierReportController = {
       });
     } catch (error) {
       if (error.statusCode) {
-        return res.status(error.statusCode).json({ success: false, message: error.message });
+        return res.status(error.statusCode).json({
+          success: false,
+          code: error.code || undefined,
+          message: error.message
+        });
       }
       next(error);
     }
@@ -346,6 +360,15 @@ const cashierReportController = {
       const fullData = await CashierReport.getDailyReport(branchId, dateOnly);
       const dpCount = Number(pulledData?.dp_deposit_count || 0);
       const adminCount = Number(pulledData?.admin_pesanan_count || 0);
+
+      cashierRealtime.broadcastOrdersSynced(branchId, dateOnly, {
+        syncedBy: {
+          id: req.user.id,
+          name: req.user.name || req.user.email || 'User',
+          role: req.user.role
+        },
+        report: fullData
+      });
 
       return res.json({
         success: true,
@@ -541,6 +564,26 @@ const cashierReportController = {
         user: req.user
       });
 
+      try {
+        const [repRow] = await query(
+          `SELECT DATE_FORMAT(report_date, '%Y-%m-%d') as report_date FROM cashier_daily_reports WHERE id = ? LIMIT 1`,
+          [reportId]
+        );
+        if (repRow?.report_date) {
+          cashierRealtime.broadcastNotesUpdated(branchId, repRow.report_date, {
+            updatedBy: {
+              id: req.user.id,
+              name: req.user.name || req.user.email || 'User',
+              role: req.user.role
+            },
+            action: 'add',
+            note
+          });
+        }
+      } catch (rtErr) {
+        console.warn('[CashierRealtime addNote broadcast skipped]', rtErr.message);
+      }
+
       return res.status(201).json({
         success: true,
         message: 'Catatan review berhasil ditambahkan.',
@@ -574,6 +617,30 @@ const cashierReportController = {
         isResolved: Boolean(req.body.is_resolved),
         user: req.user
       });
+
+      try {
+        const [repRow] = await query(
+          `SELECT DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date
+           FROM cashier_report_notes crn
+           JOIN cashier_daily_reports cdr ON crn.report_id = cdr.id
+           WHERE crn.id = ? LIMIT 1`,
+          [noteId]
+        );
+        if (repRow?.report_date) {
+          cashierRealtime.broadcastNotesUpdated(branchId, repRow.report_date, {
+            updatedBy: {
+              id: req.user.id,
+              name: req.user.name || req.user.email || 'User',
+              role: req.user.role
+            },
+            action: 'resolve',
+            noteId,
+            isResolved: result.is_resolved
+          });
+        }
+      } catch (rtErr) {
+        console.warn('[CashierRealtime toggleNoteResolved broadcast skipped]', rtErr.message);
+      }
 
       return res.json({
         success: true,
@@ -609,7 +676,32 @@ const cashierReportController = {
       }
 
       const noteId = parseInt(req.params.noteId, 10);
+      let noteReportDate = null;
+      try {
+        const [repRow] = await query(
+          `SELECT DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date
+           FROM cashier_report_notes crn
+           JOIN cashier_daily_reports cdr ON crn.report_id = cdr.id
+           WHERE crn.id = ? LIMIT 1`,
+          [noteId]
+        );
+        noteReportDate = repRow?.report_date || null;
+      } catch {
+        // ignore
+      }
       await CashierReport.deleteNote({ noteId, branchId, user: req.user });
+
+      if (noteReportDate) {
+        cashierRealtime.broadcastNotesUpdated(branchId, noteReportDate, {
+          updatedBy: {
+            id: req.user.id,
+            name: req.user.name || req.user.email || 'User',
+            role: req.user.role
+          },
+          action: 'delete',
+          noteId
+        });
+      }
 
       return res.json({
         success: true,
@@ -1360,6 +1452,16 @@ const cashierReportController = {
         reportDate: dateOnly,
         isLocked: Boolean(isLocked),
         user: req.user
+      });
+
+      cashierRealtime.broadcastLockChanged(branchId, dateOnly, {
+        changedBy: {
+          id: req.user.id,
+          name: req.user.name || req.user.email || 'User',
+          role: req.user.role
+        },
+        isLocked: Boolean(isLocked),
+        lockedByName: req.user.name || req.user.email || 'User'
       });
 
       return res.json({

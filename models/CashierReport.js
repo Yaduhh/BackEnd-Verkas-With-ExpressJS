@@ -1831,7 +1831,10 @@ class CashierReport {
 
     const resultId = await dbTransaction(async (conn) => {
       const [existingRows] = await conn.execute(
-        `SELECT id, omzet_transaction_id, status, is_locked FROM cashier_daily_reports WHERE branch_id = ? AND report_date = ? LIMIT 1`,
+        `SELECT id, omzet_transaction_id, status, is_locked, updated_at
+         FROM cashier_daily_reports
+         WHERE branch_id = ? AND report_date = ?
+         LIMIT 1 FOR UPDATE`,
         [branchId, dateStr]
       );
 
@@ -1840,6 +1843,16 @@ class CashierReport {
         const err = new Error('Laporan tanggal ini telah dikunci dan tidak dapat diubah oleh kasir.');
         err.statusCode = 403;
         throw err;
+      }
+      if (isUpdate && payload.expected_updated_at && !payload.force_overwrite && existingRows[0].updated_at) {
+        const dbTime = new Date(existingRows[0].updated_at).getTime();
+        const expectedTime = new Date(payload.expected_updated_at).getTime();
+        if (Number.isFinite(dbTime) && Number.isFinite(expectedTime) && (dbTime - expectedTime) > 1000) {
+          const err = new Error('Laporan tanggal ini baru saja disimpan oleh pengguna lain. Muat ulang data terbaru agar tidak saling menimpa.');
+          err.statusCode = 409;
+          err.code = 'VERSION_CONFLICT';
+          throw err;
+        }
       }
       const existingId = isUpdate ? existingRows[0].id : null;
       const existingOmzetTxId = isUpdate ? existingRows[0].omzet_transaction_id : null;

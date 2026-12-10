@@ -1,8 +1,10 @@
+const http = require('http');
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const config = require('./config/config');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
+const { initCashierRealtime } = require('./services/cashierRealtimeService');
 
 // Import routes
 const authRoutes = require('./routes/authRoutes');
@@ -63,39 +65,41 @@ const allowedOrigins = [
   /^http:\/\/192\.168\.\d+\.\d+:3000$/, // Physical device Backend
 ];
 
+const corsOriginValidator = function (origin, callback) {
+  // Allow requests with no origin (mobile apps, Postman, etc.)
+  // iOS Simulator dan Android Emulator biasanya tidak mengirim origin
+  if (!origin) {
+    console.log('⚠️  Request without origin (mobile app) - allowing');
+    return callback(null, true);
+  }
+
+  // Check if origin is allowed
+  const isAllowed = allowedOrigins.some(allowed => {
+    if (typeof allowed === 'string') {
+      return origin === allowed;
+    }
+    if (allowed instanceof RegExp) {
+      return allowed.test(origin);
+    }
+    return false;
+  });
+
+  // In development, allow all origins for easier testing
+  if (process.env.NODE_ENV === 'development') {
+    return callback(null, true);
+  }
+
+  if (isAllowed) {
+    console.log(`✅ Allowed origin: ${origin}`);
+    callback(null, true);
+  } else {
+    console.log(`❌ Blocked origin: ${origin}`);
+    callback(new Error('Not allowed by CORS'));
+  }
+};
+
 app.use(cors({
-  origin: function (origin, callback) {
-    // Allow requests with no origin (mobile apps, Postman, etc.)
-    // iOS Simulator dan Android Emulator biasanya tidak mengirim origin
-    if (!origin) {
-      console.log('⚠️  Request without origin (mobile app) - allowing');
-      return callback(null, true);
-    }
-
-    // Check if origin is allowed
-    const isAllowed = allowedOrigins.some(allowed => {
-      if (typeof allowed === 'string') {
-        return origin === allowed;
-      }
-      if (allowed instanceof RegExp) {
-        return allowed.test(origin);
-      }
-      return false;
-    });
-
-    // In development, allow all origins for easier testing
-    if (process.env.NODE_ENV === 'development') {
-      return callback(null, true);
-    }
-
-    if (isAllowed) {
-      console.log(`✅ Allowed origin: ${origin}`);
-      callback(null, true);
-    } else {
-      console.log(`❌ Blocked origin: ${origin}`);
-      callback(new Error('Not allowed by CORS'));
-    }
-  },
+  origin: corsOriginValidator,
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Branch-Id'],
@@ -342,12 +346,16 @@ app.use(notFound);
 // Error handler (must be last)
 app.use(errorHandler);
 
-// Start server
+// Start HTTP server + Socket.IO realtime
 const PORT = config.port;
-app.listen(PORT, () => {
+const server = http.createServer(app);
+initCashierRealtime(server, corsOriginValidator);
+
+server.listen(PORT, () => {
   console.log(`🚀 Server running on port ${PORT}`);
   console.log(`📝 Environment: ${config.env}`);
   console.log(`🌐 CORS enabled for: ${config.corsOrigin}`);
+  console.log(`⚡ Cashier Realtime Socket.IO active at /cashier-realtime`);
   console.log(`\n💡 Run migrations: npm run migrate`);
   console.log(`💡 Check status: npm run migrate:status\n`);
 });
