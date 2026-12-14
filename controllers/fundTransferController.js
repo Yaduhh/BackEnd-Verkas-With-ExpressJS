@@ -15,6 +15,7 @@ exports.getAll = async (req, res, next) => {
       start_date,
       end_date,
       bank_account_id,
+      mine_only,
       from_bank_account_id,
       to_bank_account_id,
       search,
@@ -24,6 +25,7 @@ exports.getAll = async (req, res, next) => {
 
     const result = await FundTransfer.findAll({
       branchId: parseInt(branchId),
+      creatorUserId: mine_only === 'true' ? req.userId : null,
       startDate: start_date || null,
       endDate: end_date || null,
       bankAccountId: bank_account_id ? parseInt(bank_account_id) : null,

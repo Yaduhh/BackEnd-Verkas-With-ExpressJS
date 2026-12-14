@@ -1,3 +1,4 @@
+const { goodsReceiptRows } = require('./cashierGoodsReceiptService');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -209,7 +210,7 @@ async function buildCashierReportImageBuffer({ dailyReport, branchName, datePara
   const drawSectionBar = (title, bgColor = '#D9D9D9') => {
     ensureSpace(24);
     doc.save();
-    doc.rect(MARGIN, y, CONTENT_W, 18).fillAndStroke(bgColor, '#000000');
+    doc.lineWidth(1.25).rect(MARGIN, y, CONTENT_W, 18).fillAndStroke(bgColor, '#000000');
     doc.fillColor('#000000').font('Helvetica-Bold').fontSize(9);
     doc.text(title, MARGIN + 6, y + 4.5, { width: CONTENT_W - 12, align: 'left' });
     doc.restore();
@@ -242,19 +243,23 @@ async function buildCashierReportImageBuffer({ dailyReport, branchName, datePara
     cols.forEach((cell, i) => {
       const w = widths[i];
       doc.save();
+      doc.lineWidth(1.25).rect(x, y, w, actualH);
       if (fill) {
-        doc.rect(x, y, w, actualH).fillAndStroke(fill, '#334155');
+        doc.fillAndStroke(fill, '#000000');
       } else {
-        doc.rect(x, y, w, actualH).stroke('#334155');
+        doc.stroke('#000000');
       }
-      doc.fillColor('#000000').font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(fontSize);
+      doc.fillColor('#000000').strokeColor('#000000').lineWidth(bold ? 0.12 : 0.28)
+        .font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(fontSize);
+      const textStyle = { fill: true, stroke: true };
       if (isRpCell(cell)) {
         const innerW = Math.max(8, w - 8);
-        doc.text('Rp', x + 4, y + 4, { width: 16, align: 'left' });
-        doc.text(fmtRpNum(cell.value), x + 4, y + 4, { width: innerW, align: 'right' });
+        doc.text('Rp', x + 4, y + 4, { ...textStyle, width: 16, align: 'left' });
+        doc.text(fmtRpNum(cell.value), x + 4, y + 4, { ...textStyle, width: innerW, align: 'right' });
       } else {
         const align = aligns[i] || 'left';
         doc.text(String(cell ?? ''), x + 4, y + 4, {
+          ...textStyle,
           width: Math.max(8, w - 8),
           align
         });
@@ -563,7 +568,7 @@ async function buildCashierReportImageBuffer({ dailyReport, branchName, datePara
     y += 8;
   }
 
-  const goodsReceipts = Array.isArray(dailyReport?.goods_receipts) ? dailyReport.goods_receipts : [];
+  const goodsReceipts = goodsReceiptRows(dailyReport || {});
   if (goodsReceipts.length > 0) {
     const grW = [36, 360, 120, 110, 159.89];
     ensureSpace(36 + goodsReceipts.length * 16);
@@ -586,105 +591,7 @@ async function buildCashierReportImageBuffer({ dailyReport, branchName, datePara
     y += 8;
   }
 
-  // 7. DP / DEPOSIT ORDERS (if rows exist)
-  const dpOrders = Array.isArray(dailyReport?.dp_orders) ? dailyReport.dp_orders : [];
-  if (dpOrders.length > 0) {
-    const dpW = [26, 120, 68, 78, 68, 75, 68, 75, 65, 78, 64.89];
-    const drawDpHeader = () => {
-      drawTableRow(
-        ['NO', 'KONSUMEN', 'TGL AMBIL', 'HARGA PRODUK', 'TGL DP', 'DP/DEPOSIT', 'TGL LUNAS', 'SISA LUNAS', 'ONGKIR', 'TOTAL', 'VIA'],
-        dpW,
-        { fill: '#FCE4D6', bold: true, fontSize: 6.5, aligns: ['center', 'left', 'center', 'right', 'center', 'right', 'center', 'right', 'right', 'right', 'center'] }
-      );
-    };
-    ensureSpace(54);
-    drawSectionBar('LAPORAN DP / DEPOSIT PENJUALAN OUTLET');
-    drawDpHeader();
-    dpOrders.forEach((o, idx) => {
-      const prod = toNum(o.product_total_amount);
-      const ongkir = toNum(o.ongkir_amount);
-      const total = toNum(o.total_amount) || round2(prod + ongkir);
-      drawTableRow(
-        [
-          idx + 1,
-          o.customer_name || '-',
-          fmtDate(o.planned_pickup_date),
-          rpCell(prod),
-          fmtDate(o.dp_transfer_date),
-          rpCell(o.dp_amount),
-          fmtDate(o.settlement_transfer_date),
-          rpCell(o.settlement_amount),
-          rpCell(ongkir),
-          rpCell(total),
-          o.dp_channel || o.settlement_channel || '-'
-        ],
-        dpW,
-        { fontSize: 6.5, aligns: ['center', 'left', 'center', 'right', 'center', 'right', 'center', 'right', 'right', 'right', 'center'], onPageBreak: drawDpHeader }
-      );
-    });
-    y += 8;
-  }
-
-  // 8. ADMIN PESANAN (if rows exist)
-  const adminOrders = Array.isArray(dailyReport?.admin_orders) ? dailyReport.admin_orders : [];
-  if (adminOrders.length > 0) {
-    const admW = [26, 130, 82, 82, 75, 68, 80, 68, 75, 99.89];
-    const drawAdmHeader = () => {
-      drawTableRow(
-        ['NO', 'KONSUMEN', 'TF BCA', 'TF MANDIRI', 'DP', 'TGL DP', 'SISA LUNAS', 'TGL LUNAS', 'ONGKIR', 'TOTAL'],
-        admW,
-        { fill: '#FCE4D6', bold: true, fontSize: 6.5, aligns: ['center', 'left', 'right', 'right', 'right', 'center', 'right', 'center', 'right', 'right'] }
-      );
-    };
-    ensureSpace(54);
-    drawSectionBar('LAPORAN ADMIN PESANAN PENJUALAN HARI INI');
-    drawAdmHeader();
-    let sumAdmBca = 0;
-    let sumAdmMandiri = 0;
-    let sumAdmDp = 0;
-    let sumAdmSisa = 0;
-    let sumAdmOngkir = 0;
-    let sumAdmTotal = 0;
-    adminOrders.forEach((o, idx) => {
-      const bca = toNum(o.tf_bca_amount) + toNum(o.extra_data?.tf_bca_c1_amount);
-      const mandiri = toNum(o.tf_mandiri_amount);
-      const dp = toNum(o.dp_amount);
-      const sisa = toNum(o.settlement_amount);
-      const ongkir = toNum(o.ongkir_amount) || round2(toNum(o.ongkir_bca_amount) + toNum(o.ongkir_mandiri_amount));
-      const total = toNum(o.total_amount) || round2(bca + mandiri + ongkir);
-      sumAdmBca += bca;
-      sumAdmMandiri += mandiri;
-      sumAdmDp += dp;
-      sumAdmSisa += sisa;
-      sumAdmOngkir += ongkir;
-      sumAdmTotal += total;
-
-      drawTableRow(
-        [
-          idx + 1,
-          o.customer_name || '-',
-          rpCell(bca),
-          rpCell(mandiri),
-          rpCell(dp),
-          fmtDate(o.dp_transfer_date),
-          rpCell(sisa),
-          fmtDate(o.settlement_transfer_date),
-          rpCell(ongkir),
-          rpCell(total)
-        ],
-        admW,
-        { fontSize: 6.5, aligns: ['center', 'left', 'right', 'right', 'right', 'center', 'right', 'center', 'right', 'right'], onPageBreak: drawAdmHeader }
-      );
-    });
-    drawTableRow(
-      ['', 'TOTAL ADMIN PESANAN', rpCell(sumAdmBca), rpCell(sumAdmMandiri), rpCell(sumAdmDp), '', rpCell(sumAdmSisa), '', rpCell(sumAdmOngkir), rpCell(sumAdmTotal)],
-      admW,
-      { fill: '#F2F2F2', bold: true, fontSize: 6.5, aligns: ['center', 'left', 'right', 'right', 'right', 'center', 'right', 'center', 'right', 'right'] }
-    );
-    y += 8;
-  }
-
-  // 9. CATATAN KASIR (if present)
+  // 7. CATATAN KASIR (if present)
   if (report.kasir_notes && String(report.kasir_notes).trim()) {
     ensureSpace(40);
     drawSectionBar('CATATAN KASIR');

@@ -3,6 +3,7 @@ const { query, transaction: dbTransaction } = require('../config/database');
 class FundTransfer {
   static async findAll({
     branchId,
+    creatorUserId = null,
     startDate = null,
     endDate = null,
     bankAccountId = null,
@@ -14,6 +15,11 @@ class FundTransfer {
   } = {}) {
     let whereClause = 'WHERE ft.branch_id = ? AND ft.status_deleted = 0';
     const params = [branchId];
+
+    if (creatorUserId !== null) {
+      whereClause += ' AND ft.user_id = ?';
+      params.push(creatorUserId);
+    }
 
     if (startDate && endDate) {
       whereClause += ' AND ft.transfer_date BETWEEN ? AND ?';

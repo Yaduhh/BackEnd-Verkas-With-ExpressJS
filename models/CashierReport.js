@@ -1,3 +1,4 @@
+const { normalizeManualReceipts, getBosgilReceipts, goodsReceiptRows } = require('../services/cashierGoodsReceiptService');
 const { query, transaction: dbTransaction } = require('../config/database');
 const {
   ensureOrderPaymentMethodColumns,
@@ -300,6 +301,7 @@ function computeReportDiff(prevSnapshot, nextSnapshot) {
     ['sold_items', 'Laporan Item Terjual'],
     ['entertainments', 'Rincian Entertaint'],
     ['goods_receipts', 'Penerimaan Barang'],
+    ['manual_goods_receipts', 'Kedatangan Manual'],
     ['dp_orders', 'Laporan DP / Deposit'],
     ['admin_orders', 'Laporan Admin Pesanan'],
     ['offline_orders', 'Laporan Penjualan Offline']
@@ -1269,6 +1271,7 @@ class CashierReport {
         ...e,
         total_price: toNum(e.total_price)
       })),
+      manual_goods_receipts: parseJsonArraySafe(r.manual_goods_receipts),
       goods_receipts: goodsReceipts.map((g) => ({
         ...g,
         qty: toNum(g.qty)
@@ -1520,7 +1523,7 @@ class CashierReport {
     };
   }
 
-  static async getDailyReport(branchId, reportDate) {
+  static async getDailyReport(branchId, reportDate, { includeBosgil = false } = {}) {
     await ensureReportLockColumns();
     const dateStr = sanitizeDateOnly(reportDate) || new Date().toISOString().split('T')[0];
     const [yearStr, monthStr] = dateStr.split('-');
@@ -1636,17 +1639,24 @@ class CashierReport {
       )
     ]);
 
+    const bosgil = includeBosgil ? await getBosgilReceipts(branchId, dateStr) : null;
+    const receiptData = {
+      goods_receipts: snapshot?.goods_receipts || [],
+      manual_goods_receipts: snapshot?.manual_goods_receipts || [],
+      ...(bosgil && { bosgil_goods_receipts: bosgil.receipts, bosgil_goods_receipts_status: bosgil.status })
+    };
     return {
       report_date: dateStr,
       branch_id: Number(branchId),
       branch_config: branchConfig,
+      ...receiptData,
+      goods_receipt_rows: goodsReceiptRows(receiptData),
       report: snapshot ? snapshot.report : null,
       omzet_items: snapshot ? snapshot.omzet_items : [],
       sales_channel_items: snapshot ? (snapshot.sales_channel_items || []) : [],
       sold_items: snapshot ? (snapshot.sold_items || []) : [],
       sold_item_masters: allSoldMasters.filter((m) => m.is_active),
       entertainments: snapshot ? snapshot.entertainments : [],
-      goods_receipts: snapshot ? snapshot.goods_receipts : [],
       dp_orders: snapshot ? snapshot.dp_orders : [],
       admin_orders: snapshot ? snapshot.admin_orders : [],
       offline_orders: snapshot ? (snapshot.offline_orders || []) : [],
@@ -1828,6 +1838,10 @@ class CashierReport {
     await ensureReportLockColumns();
     await ensureOrderPaymentMethodColumns();
     await ensurePiutangDetailIdColumn();
+
+    const manualReceipts = payload.manual_goods_receipts === undefined
+      ? undefined
+      : normalizeManualReceipts(payload.manual_goods_receipts, dateStr);
 
     const resultId = await dbTransaction(async (conn) => {
       const [existingRows] = await conn.execute(
@@ -2148,7 +2162,9 @@ class CashierReport {
         omzetGross,
         channelGross,
         pmMap,
-        validateWhenPresentOnly: nextStatus !== 'draft'
+        validateWhenPresentOnly: false,
+        requireFullWhenOmzetPositive: nextStatus !== 'draft',
+        requireActiveChannels: nextStatus !== 'draft'
       });
 
       const branchSoldMasters = branchConfig.show_sold_items
@@ -2414,6 +2430,12 @@ class CashierReport {
         );
       }
 
+      if (manualReceipts !== undefined) {
+        await conn.execute('UPDATE cashier_daily_reports SET manual_goods_receipts = ? WHERE id = ?', [
+          JSON.stringify(manualReceipts), reportId
+        ]);
+      }
+
       await conn.execute(`DELETE FROM cashier_report_goods_receipts WHERE report_id = ?`, [reportId]);
       for (const g of goodsReceipts) {
         await conn.execute(
@@ -2594,6 +2616,7 @@ class CashierReport {
         sold_items: soldItems,
         entertainments,
         goods_receipts: goodsReceipts,
+        manual_goods_receipts: manualReceipts ?? prevSnapshot?.manual_goods_receipts ?? [],
         dp_orders: dpOrders,
         admin_orders: adminOrders,
         offline_orders: offlineOrders
@@ -2745,7 +2768,7 @@ class CashierReport {
 
   static async _normalizeAndValidateSalesChannels(
     conn,
-    { branchId, rawItems, omzetItems, omzetGross, channelGross = null, pmMap = new Map(), validateWhenPresentOnly = true, requireFullWhenOmzetPositive = false }
+    { branchId, rawItems, omzetItems, omzetGross, channelGross = null, pmMap = new Map(), validateWhenPresentOnly = true, requireFullWhenOmzetPositive = false, requireActiveChannels = false }
   ) {
     const [branchScRows] = await conn.execute(
       `SELECT id, name FROM sales_channels WHERE branch_id = ? AND status_deleted = 0 AND is_active = 1`,
@@ -2797,6 +2820,20 @@ class CashierReport {
       branchScRows.length > 0 &&
       omzetGross > 0 &&
       ((validateWhenPresentOnly && salesChannelItems.length > 0) || requireFullWhenOmzetPositive);
+
+    if (requireActiveChannels && omzetGross > 0) {
+      let message;
+      if (branchScRows.length === 0) message = 'Aktifkan minimal satu Sales Channel untuk cabang ini sebelum mengirim laporan.';
+      else if (salesChannelItems.length === 0) message = 'Isi Sales Channel sebelum mengirim laporan.';
+      else if (salesChannelItems.some((item) => !scMap.has(item.sales_channel_id))) {
+        message = 'Pilih Sales Channel yang aktif di cabang ini.';
+      }
+      if (message) {
+        const error = new Error(message);
+        error.statusCode = 400;
+        throw error;
+      }
+    }
 
     if (shouldValidate) {
       const totalAllocated = round2(salesChannelItems.reduce((s, r) => s + r.amount, 0));

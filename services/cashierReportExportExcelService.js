@@ -1,3 +1,4 @@
+const { goodsReceiptRows } = require('./cashierGoodsReceiptService');
 const ExcelJS = require('exceljs');
 
 const toNum = (val) => {
@@ -602,7 +603,7 @@ function appendDailyBlock(ws, dailyData, branchName) {
 
   // 7. RINCIAN ENTERTAINT & DATA PENERIMAAN BARANG
   const entertainments = Array.isArray(dailyData.entertainments) ? dailyData.entertainments : [];
-  const goods = Array.isArray(dailyData.goods_receipts) ? dailyData.goods_receipts : [];
+  const goods = goodsReceiptRows(dailyData);
 
   if (branchConfig.show_entertain_goods || entertainments.length > 0) {
     addMergedTitleBar(ws, 'RINCIAN ENTERTAINT', 5);

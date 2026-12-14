@@ -116,7 +116,7 @@ const cashierReportController = {
       }
 
       const date = req.query.date || new Date().toISOString().split('T')[0];
-      const data = await CashierReport.getDailyReport(branchId, date);
+      const data = await CashierReport.getDailyReport(branchId, date, { includeBosgil: true });
       return res.json({ success: true, data });
     } catch (error) {
       if (error.statusCode) {
@@ -195,7 +195,7 @@ const cashierReportController = {
         user: req.user
       });
 
-      const fullData = await CashierReport.getDailyReport(branchId, dateOnly);
+      const fullData = await CashierReport.getDailyReport(branchId, dateOnly, { includeBosgil: true });
 
       cashierRealtime.broadcastReportSaved(branchId, dateOnly, {
         savedBy: {
@@ -1348,10 +1348,10 @@ const cashierReportController = {
         }
 
         dailyReports = await Promise.all(
-          dates.map((d) => CashierReport.getDailyReport(branchId, d))
+          dates.map((d) => CashierReport.getDailyReport(branchId, d, { includeBosgil: true }))
         );
       } else {
-        const single = await CashierReport.getDailyReport(branchId, dateParam);
+        const single = await CashierReport.getDailyReport(branchId, dateParam, { includeBosgil: true });
         dailyReports = [single];
       }
 
@@ -1395,7 +1395,7 @@ const cashierReportController = {
       const branchName = branch?.name || `Cabang ${branchId}`;
       const safeSlug = String(branchName).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'outlet';
 
-      const dailyReport = await CashierReport.getDailyReport(branchId, dateParam);
+      const dailyReport = await CashierReport.getDailyReport(branchId, dateParam, { includeBosgil: true });
       const buffer = await buildCashierReportImageBuffer({
         dailyReport,
         branchName,
