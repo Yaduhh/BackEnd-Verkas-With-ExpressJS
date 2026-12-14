@@ -51,3 +51,12 @@ firebase-service-account*.json
 verkas-c342f-f4f33dad77c1.json
 
 
+
+# Environment backups (JANGAN pernah commit - berisi secret)
+.env.backup*
+.env.*.backup*
+
+# Backup database & folder backup lokal
+backups/
+*.sql
+*.sql.gz
