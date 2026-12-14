@@ -9,6 +9,7 @@ const LogService = require('../services/logService');
 const config = require('../config/config');
 const { query } = require('../config/database');
 const axios = require('axios');
+const { bosgilIntegrationHeaders } = require('../utils/bosgilIntegrationAuth');
 
 // Helper: Notify Bosgil Backend when a PO-linked transaction's refund is created/updated/deleted in VerKas
 const notifyBosgilRefundSync = (transaction) => {
@@ -24,7 +25,7 @@ const notifyBosgilRefundSync = (transaction) => {
           external_reference_id: extRef,
           transaction_id: transaction.id
         },
-        { timeout: 8000 }
+        { timeout: 8000, headers: bosgilIntegrationHeaders() }
       )
       .catch((err) => {
         console.error('[Bosgil Refund Sync Webhook Warning]:', err.message);
@@ -60,7 +61,7 @@ const notifyBosgilTransactionSync = async (action, txOrId) => {
         action,
         transaction: tx
       },
-      { timeout: 10000 }
+      { timeout: 10000, headers: bosgilIntegrationHeaders() }
     );
 
     const newExtRef = res.data?.data?.external_reference_id;

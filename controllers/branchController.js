@@ -2,6 +2,7 @@ const Branch = require('../models/Branch');
 const User = require('../models/User');
 const SalesChannel = require('../models/SalesChannel');
 const axios = require('axios');
+const { bosgilIntegrationHeaders } = require('../utils/bosgilIntegrationAuth');
 const zlib = require('zlib');
 
 // Get all branches user has access to
@@ -832,6 +833,7 @@ const getHutang = async (req, res, next) => {
       fetchPromise = (async () => {
         const bosgilBaseUrl = (process.env.BOSGIL_API_BASE_URL || 'http://localhost:3001').replace(/\/+$/, '');
         const response = await axios.get(`${bosgilBaseUrl}/api/verkas-integration/unpaid-pos`, {
+          headers: bosgilIntegrationHeaders(),
           params: {
             branch_id: branchId,
             search: search || '',
@@ -1128,6 +1130,7 @@ const exportHutangExcel = async (req, res, next) => {
       const { start_date, end_date } = req.query;
       const bosgilBaseUrl = (process.env.BOSGIL_API_BASE_URL || 'http://localhost:3001').replace(/\/+$/, '');
       const response = await axios.get(`${bosgilBaseUrl}/api/verkas-integration/unpaid-pos`, {
+        headers: bosgilIntegrationHeaders(),
         params: {
           branch_id: branchId,
           ...(start_date ? { start_date } : {}),
@@ -1475,6 +1478,7 @@ const exportHutangPdf = async (req, res, next) => {
       const { start_date, end_date } = req.query;
       const bosgilBaseUrl = (process.env.BOSGIL_API_BASE_URL || 'http://localhost:3001').replace(/\/+$/, '');
       const response = await axios.get(`${bosgilBaseUrl}/api/verkas-integration/unpaid-pos`, {
+        headers: bosgilIntegrationHeaders(),
         params: {
           branch_id: branchId,
           ...(start_date ? { start_date } : {}),
