@@ -91,6 +91,7 @@ async function getBosgilReceipts(branchId, date) {
       receipts: data.data.map((receipt) => ({
         ...receipt,
         paraf_penerima: attachmentUrl(receipt.paraf_penerima, publicUrl),
+        paraf_pengirim: attachmentUrl(receipt.paraf_pengirim, publicUrl),
         lampiran: (Array.isArray(receipt.lampiran) ? receipt.lampiran : [])
           .map((file) => ({ ...file, url: attachmentUrl(file?.url, publicUrl) }))
           .filter((file) => file.url),
