@@ -128,7 +128,15 @@ const TABLE_SPECS = {
     label: 'Laporan Penjualan Online Web Hari Ini',
     orderSection: 'admin_pesanan',
     titleKeywords: ['penjualan online web'],
-    requiredAny: ['tf_bca_amount', 'tf_bca_c1_amount', 'tf_mandiri_amount', 'ongkir_amount'],
+    splitOngkirByChannel: true,
+    requiredAny: [
+      'tf_bca_amount',
+      'tf_bca_c1_amount',
+      'tf_mandiri_amount',
+      'ongkir_bca_amount',
+      'ongkir_bca_c1_amount',
+      'ongkir_mandiri_amount'
+    ],
     fields: [
       { key: 'customer_name', label: 'Nama Konsumen', aliases: ['nama konsumen', 'nama customer', 'konsumen', 'customer', 'nama'] },
       { key: 'dp_transfer_date', label: 'Tanggal Transfer', aliases: ['tanggal transfer', 'tgl transfer', 'tgl tf'] },
@@ -136,7 +144,9 @@ const TABLE_SPECS = {
       { key: 'tf_bca_amount', label: 'Pembayaran TF BCA CV', aliases: ['pembayaran tf bca cv', 'tf bca cv', 'bca cv'] },
       { key: 'tf_bca_c1_amount', label: 'Pembayaran TF BCA C1', aliases: ['pembayaran tf bca c1', 'tf bca c1', 'bca c1'] },
       { key: 'tf_mandiri_amount', label: 'Pembayaran TF Mandiri', aliases: ['pembayaran tf mandiri', 'tf mandiri', 'mandiri'] },
-      { key: 'ongkir_amount', label: 'Nominal Ongkir', aliases: ['nominal ongkir', 'ongkir'] },
+      { key: 'ongkir_bca_amount', label: 'Nominal Ongkir TF BCA CV', aliases: ['nominal ongkir tf bca cv', 'nominal ongkir', 'ongkir bca cv', 'ongkir'] },
+      { key: 'ongkir_bca_c1_amount', label: 'Nominal Ongkir TF BCA C1', aliases: ['nominal ongkir tf bca c1', 'ongkir bca c1'] },
+      { key: 'ongkir_mandiri_amount', label: 'Nominal Ongkir TF MANDIRI', aliases: ['nominal ongkir tf mandiri', 'ongkir mandiri'] },
       { key: 'total_amount', label: 'Total', aliases: ['total'] },
       { key: 'notes', label: 'Keterangan Lain-Lain', aliases: ['keterangan lain-lain', 'keterangan lain', 'keterangan', 'catatan', 'notes'] }
     ],
@@ -148,7 +158,9 @@ const TABLE_SPECS = {
       'Pembayaran TF BCA CV',
       'Pembayaran TF BCA C1',
       'Pembayaran TF Mandiri',
-      'Nominal Ongkir',
+      'Nominal Ongkir TF BCA CV',
+      'Nominal Ongkir TF BCA C1',
+      'Nominal Ongkir TF MANDIRI',
       'Total',
       'Keterangan Lain-Lain'
     ]
@@ -360,6 +372,7 @@ function parseRowsFromMatrix(matrix, detected, spec, paymentMethods, bankAccount
     const ongkirBca = parseExcelNumberCell(getCell(rawRow, 'ongkir_bca_amount'));
     const ongkirMandiri = parseExcelNumberCell(getCell(rawRow, 'ongkir_mandiri_amount'));
     const rawOngkir = parseExcelNumberCell(getCell(rawRow, 'ongkir_amount'));
+    const rawOngkirBcaC1 = parseExcelNumberCell(getCell(rawRow, 'ongkir_bca_c1_amount'));
     const rawTotal = parseExcelNumberCell(getCell(rawRow, 'total_amount'));
 
     const itemName = String(getCell(rawRow, 'item_name') || '').trim();
@@ -394,7 +407,7 @@ function parseRowsFromMatrix(matrix, detected, spec, paymentMethods, bankAccount
     if (spec.orderSection === 'dp_deposit' && !totalAmount) {
       totalAmount = productTotal + rawOngkir;
     } else if (spec.orderSection === 'admin_pesanan') {
-      const hasAnyComponent = tfBca + tfBcaC1 + tfMandiri + rawOngkir + dpAmount + settlementAmount + ongkirBca + ongkirMandiri;
+      const hasAnyComponent = tfBca + tfBcaC1 + tfMandiri + rawOngkir + dpAmount + settlementAmount + ongkirBca + ongkirMandiri + rawOngkirBcaC1;
       if (hasAnyComponent > 0 && !rawTotal) {
         totalAmount = hasAnyComponent;
       }
@@ -419,6 +432,7 @@ function parseRowsFromMatrix(matrix, detected, spec, paymentMethods, bankAccount
       settlementAmount > 0 ||
       ongkirBca > 0 ||
       ongkirMandiri > 0 ||
+      rawOngkirBcaC1 > 0 ||
       rawOngkir > 0 ||
       totalAmount > 0
     );
@@ -430,6 +444,7 @@ function parseRowsFromMatrix(matrix, detected, spec, paymentMethods, bankAccount
 
     const extraData = {};
     if (tfBcaC1 > 0) extraData.tf_bca_c1_amount = tfBcaC1;
+    if (rawOngkirBcaC1 > 0) extraData.ongkir_bca_c1_amount = rawOngkirBcaC1;
     if (itemName) extraData.item_name = itemName;
     if (orderChannel) extraData.order_channel = orderChannel;
 
@@ -456,7 +471,9 @@ function parseRowsFromMatrix(matrix, detected, spec, paymentMethods, bankAccount
       settlement_bank_account_name: settlementResolved.bank_account_name || null,
       ongkir_bca_amount: ongkirBca,
       ongkir_mandiri_amount: ongkirMandiri,
-      ongkir_amount: rawOngkir || (ongkirBca + ongkirMandiri),
+      ongkir_amount: spec.splitOngkirByChannel
+        ? (ongkirBca + rawOngkirBcaC1 + ongkirMandiri)
+        : (rawOngkir || (ongkirBca + ongkirMandiri)),
       total_amount: totalAmount,
       pickup_date: pickupDate,
       notes,

@@ -119,6 +119,31 @@ async function resolveExpenseBankAccount(rawBankAccountId, branchId, pocket) {
 }
 
 /**
+ * Resolves the source bank account for a manual petty cash income.
+ * The selected account must be active, accessible to the branch, non-savings,
+ * and cannot be the same account linked to the pocket itself.
+ */
+async function resolveIncomeBankAccount(rawBankAccountId, branchId, pocket) {
+  const bankCheck = await resolveValidBankAccount(rawBankAccountId, branchId);
+  if (bankCheck.error) {
+    return { error: bankCheck.error };
+  }
+  if (!bankCheck.provided || bankCheck.bankAccountId === null) {
+    return { error: 'Rekening sumber wajib dipilih' };
+  }
+  if (pocket?.bank_account_id && Number(pocket.bank_account_id) === Number(bankCheck.bankAccountId)) {
+    return {
+      error: `Rekening "${bankCheck.bankAccountName || 'terhubung'}" terhubung ke Kas Kecil "${pocket.name || ''}". Pilih rekening lain sebagai sumber pemasukan.`
+    };
+  }
+  return {
+    provided: true,
+    bankAccountId: bankCheck.bankAccountId,
+    bankAccountName: bankCheck.bankAccountName
+  };
+}
+
+/**
  * GET /api/petty-cash
  * List all active petty cash pockets for a branch with cumulative balance.
  */
@@ -894,6 +919,201 @@ const deleteExpense = async (req, res, next) => {
   }
 };
 
+/**
+ * POST /api/petty-cash/:id/incomes
+ * Record a manual income (top-up) inside a petty cash pocket funded by a chosen bank account.
+ * The source bank account balance decreases automatically through the balance queries.
+ */
+const createIncome = async (req, res, next) => {
+  try {
+    const branchId = await resolveAuthorizedBranch(req, res);
+    if (!branchId) return;
+
+    const pettyCashId = parseInt(req.params.id, 10);
+    const amount = parseFloat(req.body?.amount);
+    const description = req.body?.description ? String(req.body.description).trim() : null;
+    const transactionDate = req.body?.transaction_date || req.body?.date || new Date().toISOString().slice(0, 10);
+    const lampiran = req.body?.lampiran
+      ? Array.isArray(req.body.lampiran)
+        ? JSON.stringify(req.body.lampiran)
+        : String(req.body.lampiran)
+      : null;
+
+    if (!amount || isNaN(amount) || amount <= 0) {
+      return res.status(400).json({ success: false, message: 'Nominal pemasukan harus lebih dari 0' });
+    }
+
+    const existing = await query(
+      `SELECT id, name, bank_account_id FROM petty_cashes WHERE id = ? AND branch_id = ? AND status_deleted = 0`,
+      [pettyCashId, branchId]
+    );
+    if (!existing || existing.length === 0) {
+      return res.status(404).json({ success: false, message: 'Kas Kecil tidak ditemukan' });
+    }
+
+    const incomeBank = await resolveIncomeBankAccount(req.body?.bank_account_id, branchId, existing[0]);
+    if (incomeBank.error) {
+      return res.status(400).json({ success: false, message: incomeBank.error });
+    }
+
+    const result = await query(
+      `INSERT INTO petty_cash_transactions (petty_cash_id, branch_id, type, amount, description, transaction_date, lampiran, bank_account_id, created_by)
+       VALUES (?, ?, 'topup', ?, ?, ?, ?, ?, ?)`,
+      [pettyCashId, branchId, amount, description, transactionDate, lampiran, incomeBank.bankAccountId, req.userId || null]
+    );
+
+    const [created] = await query(
+      `SELECT pct.*, ba.name AS bank_account_name, ba.account_number AS bank_account_number
+       FROM petty_cash_transactions pct
+       LEFT JOIN bank_accounts ba ON pct.bank_account_id = ba.id
+       WHERE pct.id = ?`,
+      [result.insertId]
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Pemasukan Kas Kecil berhasil dicatat',
+      data: { ...created, amount: parseFloat(created.amount) || 0 }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * PUT /api/petty-cash/:id/incomes/:txId
+ * Update a manual income inside petty cash. Auto top-ups from Kas Berjalan stay read-only.
+ */
+const updateIncome = async (req, res, next) => {
+  try {
+    const branchId = await resolveAuthorizedBranch(req, res);
+    if (!branchId) return;
+
+    const pettyCashId = parseInt(req.params.id, 10);
+    const txId = parseInt(req.params.txId, 10);
+    const amount = parseFloat(req.body?.amount);
+    const description = req.body?.description !== undefined ? (req.body.description ? String(req.body.description).trim() : null) : undefined;
+    const transactionDate = req.body?.transaction_date || req.body?.date;
+    const lampiran = req.body?.lampiran !== undefined
+      ? (req.body.lampiran ? (Array.isArray(req.body.lampiran) ? JSON.stringify(req.body.lampiran) : String(req.body.lampiran)) : null)
+      : undefined;
+
+    const pockets = await query(
+      `SELECT id, name, bank_account_id FROM petty_cashes WHERE id = ? AND branch_id = ? AND status_deleted = 0`,
+      [pettyCashId, branchId]
+    );
+    if (!pockets || pockets.length === 0) {
+      return res.status(404).json({ success: false, message: 'Kas Kecil tidak ditemukan' });
+    }
+
+    const rows = await query(
+      `SELECT * FROM petty_cash_transactions WHERE id = ? AND petty_cash_id = ? AND branch_id = ? AND status_deleted = 0`,
+      [txId, pettyCashId, branchId]
+    );
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Transaksi Kas Kecil tidak ditemukan' });
+    }
+    if (rows[0].type !== 'topup') {
+      return res.status(400).json({ success: false, message: 'Transaksi ini bukan pemasukan Kas Kecil' });
+    }
+    if (rows[0].source_transaction_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'Pemasukan ini berasal dari Kas Berjalan. Silakan ubah melalui transaksi di Kas Berjalan.'
+      });
+    }
+
+    if (!amount || isNaN(amount) || amount <= 0) {
+      return res.status(400).json({ success: false, message: 'Nominal pemasukan harus lebih dari 0' });
+    }
+
+    let nextBankAccountId = rows[0].bank_account_id;
+    if (req.body?.bank_account_id !== undefined) {
+      const incomeBank = await resolveIncomeBankAccount(req.body.bank_account_id, branchId, pockets[0]);
+      if (incomeBank.error) {
+        return res.status(400).json({ success: false, message: incomeBank.error });
+      }
+      nextBankAccountId = incomeBank.bankAccountId;
+    }
+    if (!nextBankAccountId) {
+      return res.status(400).json({ success: false, message: 'Rekening sumber wajib dipilih' });
+    }
+
+    await query(
+      `UPDATE petty_cash_transactions
+       SET amount = ?, description = ?, transaction_date = ?, lampiran = ?, bank_account_id = ?
+       WHERE id = ? AND petty_cash_id = ? AND branch_id = ?`,
+      [
+        amount,
+        description !== undefined ? description : rows[0].description,
+        transactionDate || rows[0].transaction_date,
+        lampiran !== undefined ? lampiran : rows[0].lampiran,
+        nextBankAccountId,
+        txId,
+        pettyCashId,
+        branchId
+      ]
+    );
+
+    const [updated] = await query(
+      `SELECT pct.*, ba.name AS bank_account_name, ba.account_number AS bank_account_number
+       FROM petty_cash_transactions pct
+       LEFT JOIN bank_accounts ba ON pct.bank_account_id = ba.id
+       WHERE pct.id = ?`,
+      [txId]
+    );
+
+    res.json({
+      success: true,
+      message: 'Pemasukan Kas Kecil berhasil diperbarui',
+      data: { ...updated, amount: parseFloat(updated.amount) || 0 }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * DELETE /api/petty-cash/:id/incomes/:txId
+ * Soft-delete a manual income inside petty cash. Auto top-ups from Kas Berjalan stay read-only.
+ */
+const deleteIncome = async (req, res, next) => {
+  try {
+    const branchId = await resolveAuthorizedBranch(req, res);
+    if (!branchId) return;
+
+    const pettyCashId = parseInt(req.params.id, 10);
+    const txId = parseInt(req.params.txId, 10);
+
+    const rows = await query(
+      `SELECT * FROM petty_cash_transactions WHERE id = ? AND petty_cash_id = ? AND branch_id = ? AND status_deleted = 0`,
+      [txId, pettyCashId, branchId]
+    );
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Transaksi Kas Kecil tidak ditemukan' });
+    }
+    if (rows[0].type !== 'topup') {
+      return res.status(400).json({ success: false, message: 'Transaksi ini bukan pemasukan Kas Kecil' });
+    }
+    if (rows[0].source_transaction_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'Pemasukan ini berasal dari Kas Berjalan. Silakan hapus melalui transaksi di Kas Berjalan.'
+      });
+    }
+
+    const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    await query(
+      `UPDATE petty_cash_transactions SET status_deleted = 1, deleted_at = ? WHERE id = ? AND petty_cash_id = ? AND branch_id = ?`,
+      [now, txId, pettyCashId, branchId]
+    );
+
+    res.json({ success: true, message: 'Pemasukan Kas Kecil berhasil dihapus' });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getAll,
   getById,
@@ -902,6 +1122,8 @@ module.exports = {
   deletePettyCash,
   createExpense,
   updateExpense,
-  deleteExpense
+  deleteExpense,
+  createIncome,
+  updateIncome,
+  deleteIncome
 };
-

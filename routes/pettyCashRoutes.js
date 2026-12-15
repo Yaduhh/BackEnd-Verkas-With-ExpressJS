@@ -8,7 +8,10 @@ const {
   deletePettyCash,
   createExpense,
   updateExpense,
-  deleteExpense
+  deleteExpense,
+  createIncome,
+  updateIncome,
+  deleteIncome
 } = require('../controllers/pettyCashController');
 const { authenticate } = require('../middleware/auth');
 const { getCurrentBranch } = require('../middleware/branch');
@@ -26,5 +29,8 @@ router.post('/:id/expenses', createExpense);
 router.put('/:id/expenses/:txId', updateExpense);
 router.delete('/:id/expenses/:txId', deleteExpense);
 
-module.exports = router;
+router.post('/:id/incomes', createIncome);
+router.put('/:id/incomes/:txId', updateIncome);
+router.delete('/:id/incomes/:txId', deleteIncome);
 
+module.exports = router;

@@ -82,6 +82,39 @@ const toNullableNum = (val) => {
 
 const round2 = (val) => Math.round((toNum(val) + Number.EPSILON) * 100) / 100;
 
+async function resolveAdminOngkirBankAccountId(conn, branchId, rawId) {
+  if (rawId === undefined) return undefined;
+  if (rawId === null || rawId === '') return null;
+  const id = parseInt(rawId, 10);
+  if (!Number.isFinite(id) || id <= 0) {
+    const err = new Error('Rekening tujuan ongkir tidak valid');
+    err.statusCode = 400;
+    throw err;
+  }
+  const [rows] = await conn.execute(
+    `SELECT ba.id
+     FROM bank_accounts ba
+     WHERE ba.id = ?
+       AND ba.is_active = 1
+       AND ba.type != 'savings'
+       AND (
+         ba.branch_id = ?
+         OR EXISTS (
+           SELECT 1 FROM bank_account_branches bab
+           WHERE bab.bank_account_id = ba.id AND bab.branch_id = ?
+         )
+       )
+     LIMIT 1`,
+    [id, branchId, branchId]
+  );
+  if (!rows || rows.length === 0) {
+    const err = new Error('Rekening tujuan ongkir tidak ditemukan atau tidak aktif');
+    err.statusCode = 400;
+    throw err;
+  }
+  return id;
+}
+
 const truncateLogSummary = (text, maxLen = 500) => {
   const str = String(text || '').trim();
   if (str.length <= maxLen) return str;
@@ -1031,6 +1064,15 @@ class CashierReport {
       cash_shift2: toNum(r.cash_shift2),
       endorse_entertaint_total: toNum(r.endorse_entertaint_total),
       admin_pesanan_total: toNum(r.admin_pesanan_total),
+      admin_ongkir_bca_bank_account_id: r.admin_ongkir_bca_bank_account_id
+        ? Number(r.admin_ongkir_bca_bank_account_id)
+        : null,
+      admin_ongkir_bca_c1_bank_account_id: r.admin_ongkir_bca_c1_bank_account_id
+        ? Number(r.admin_ongkir_bca_c1_bank_account_id)
+        : null,
+      admin_ongkir_mandiri_bank_account_id: r.admin_ongkir_mandiri_bank_account_id
+        ? Number(r.admin_ongkir_mandiri_bank_account_id)
+        : null,
       hpp_daily_override: toNullableNum(r.hpp_daily_override),
       operasional_daily_override: toNullableNum(r.operasional_daily_override),
       ayam_dioven_ekor: toNum(r.ayam_dioven_ekor),
@@ -1120,9 +1162,35 @@ class CashierReport {
        LEFT JOIN payment_methods pm_dp ON cro.dp_payment_method_id = pm_dp.id
        LEFT JOIN payment_methods pm_set ON cro.settlement_payment_method_id = pm_set.id
        LEFT JOIN users uv ON cro.verified_by = uv.id
-       WHERE cro.report_id = ?
-       ORDER BY cro.sort_order ASC, cro.id ASC`,
+      WHERE cro.report_id = ?
+      ORDER BY cro.sort_order ASC, cro.id ASC`,
       [reportId]
+    );
+
+    // Tandai admin order yang sudah punya pasangan DP deposit (ongkirnya sudah masuk lewat DP).
+    const linkedDpAdminRows = await exec(
+      `SELECT cro.id AS admin_order_id
+       FROM cashier_report_orders cro
+       JOIN cashier_daily_reports cdr ON cdr.id = cro.report_id
+       WHERE cro.report_id = ?
+         AND cro.order_section = 'admin_pesanan'
+         AND EXISTS (
+           SELECT 1
+           FROM cashier_report_orders dep
+           JOIN cashier_daily_reports dep_cdr ON dep_cdr.id = dep.report_id
+           WHERE dep.order_section = 'dp_deposit'
+             AND dep_cdr.branch_id = cdr.branch_id
+             AND dep.external_reference_id IN (
+               cro.external_reference_id,
+               CONCAT(cro.external_reference_id, '_dep'),
+               CONCAT(cro.external_reference_id, '_dep_dp'),
+               CONCAT(cro.external_reference_id, '_dep_lunas')
+             )
+         )`,
+      [reportId]
+    );
+    const linkedDpAdminIds = new Set(
+      (linkedDpAdminRows || []).map((row) => Number(row.admin_order_id))
     );
 
     const parseExtraData = (raw) => {
@@ -1171,7 +1239,8 @@ class CashierReport {
         is_verified: Boolean(o.is_verified),
         verified_by: o.verified_by ? Number(o.verified_by) : null,
         verified_by_name: o.verified_by_name || null,
-        verified_at: o.verified_at || null
+        verified_at: o.verified_at || null,
+        has_linked_dp_deposit: linkedDpAdminIds.has(Number(o.id))
       };
     };
 
@@ -1925,6 +1994,9 @@ class CashierReport {
           .filter((o) => {
             const extra = o.extra_data && typeof o.extra_data === 'object' ? o.extra_data : {};
             const bcaC1 = toNum(extra.tf_bca_c1_amount !== undefined ? extra.tf_bca_c1_amount : o.tf_bca_c1_amount);
+            const ongkirBcaC1 = toNum(
+              extra.ongkir_bca_c1_amount !== undefined ? extra.ongkir_bca_c1_amount : o.ongkir_bca_c1_amount
+            );
             const itemName = extra.item_name !== undefined ? extra.item_name : o.item_name;
             const orderChannel = extra.order_channel !== undefined ? extra.order_channel : o.order_channel;
             const accountHolderName =
@@ -1947,6 +2019,9 @@ class CashierReport {
               o.settlement_payment_method_id ||
               o.settlement_bank_account_id ||
               toNum(o.settlement_amount) > 0 ||
+              toNum(o.ongkir_bca_amount) > 0 ||
+              toNum(o.ongkir_mandiri_amount) > 0 ||
+              ongkirBcaC1 > 0 ||
               toNum(o.ongkir_amount) > 0 ||
               toNum(o.total_amount) > 0 ||
               o.pickup_date ||
@@ -1960,6 +2035,11 @@ class CashierReport {
             const tfBcaC1 = round2(
               rawExtra.tf_bca_c1_amount !== undefined ? rawExtra.tf_bca_c1_amount : o.tf_bca_c1_amount
             );
+            const ongkirBcaC1 = round2(
+              rawExtra.ongkir_bca_c1_amount !== undefined
+                ? rawExtra.ongkir_bca_c1_amount
+                : o.ongkir_bca_c1_amount
+            );
             const itemName = String(
               rawExtra.item_name !== undefined ? rawExtra.item_name : (o.item_name || '')
             ).trim();
@@ -1971,6 +2051,7 @@ class CashierReport {
             ).trim();
             const cleanExtra = {};
             if (tfBcaC1 > 0) cleanExtra.tf_bca_c1_amount = tfBcaC1;
+            if (ongkirBcaC1 > 0) cleanExtra.ongkir_bca_c1_amount = ongkirBcaC1;
             if (itemName) cleanExtra.item_name = itemName;
             if (orderChannel) cleanExtra.order_channel = orderChannel;
             if (accountHolderName) cleanExtra.account_holder_name = accountHolderName;
@@ -1979,18 +2060,31 @@ class CashierReport {
             const productTotal = round2(o.product_total_amount);
             const bca = round2(o.tf_bca_amount);
             const mandiri = round2(o.tf_mandiri_amount);
-            const ongkirBca = round2(o.ongkir_bca_amount);
+            let ongkirBca = round2(o.ongkir_bca_amount);
             const ongkirMandiri = round2(o.ongkir_mandiri_amount);
-            const ongkirAmt = round2(
-              o.ongkir_amount !== undefined && o.ongkir_amount !== null
-                ? o.ongkir_amount
-                : (ongkirBca + ongkirMandiri)
-            );
+            const isTokoOnlineAdminOrder =
+              section === 'admin_pesanan' && branchConfig?.order_template === 'toko_online';
+            let ongkirAmt;
+            if (isTokoOnlineAdminOrder) {
+              const providedOngkirAmount = round2(o.ongkir_amount);
+              const hasOngkirComponents = ongkirBca > 0 || ongkirBcaC1 > 0 || ongkirMandiri > 0;
+              if (!hasOngkirComponents && providedOngkirAmount > 0) {
+                // Kompatibilitas data/klien lama: "Nominal Ongkir" lama = Nominal Ongkir TF BCA CV
+                ongkirBca = providedOngkirAmount;
+              }
+              ongkirAmt = round2(ongkirBca + ongkirBcaC1 + ongkirMandiri);
+            } else {
+              ongkirAmt = round2(
+                o.ongkir_amount !== undefined && o.ongkir_amount !== null
+                  ? o.ongkir_amount
+                  : (ongkirBca + ongkirMandiri)
+              );
+            }
             const computedTotal = section === 'dp_deposit'
               ? (productTotal + ongkirAmt)
               : section === 'offline_sales'
                 ? round2(o.total_amount)
-                : branchConfig.order_template === 'toko_online'
+                : branchConfig?.order_template === 'toko_online'
                   ? round2(bca + tfBcaC1 + mandiri + ongkirAmt)
                   : round2(bca + mandiri + ongkirBca + ongkirMandiri);
             const totalAmt = toNum(o.total_amount) > 0 ? round2(o.total_amount) : computedTotal;
@@ -2282,6 +2376,22 @@ class CashierReport {
 
       const rawCreator = payload.created_by_names ? String(payload.created_by_names).trim() : '';
       const resolvedCreator = rawCreator && rawCreator !== 'Sync Pesan BosGil' ? rawCreator : (user?.name || null);
+      const resolveOngkirBankFromPayload = async (rawId, existingId) => {
+        if (rawId === undefined) return existingId ?? null;
+        return resolveAdminOngkirBankAccountId(conn, branchId, rawId);
+      };
+      const adminOngkirBcaBankAccountId = await resolveOngkirBankFromPayload(
+        payload.admin_ongkir_bca_bank_account_id,
+        prevSnapshot?.report?.admin_ongkir_bca_bank_account_id ?? null
+      );
+      const adminOngkirBcaC1BankAccountId = await resolveOngkirBankFromPayload(
+        payload.admin_ongkir_bca_c1_bank_account_id,
+        prevSnapshot?.report?.admin_ongkir_bca_c1_bank_account_id ?? null
+      );
+      const adminOngkirMandiriBankAccountId = await resolveOngkirBankFromPayload(
+        payload.admin_ongkir_mandiri_bank_account_id,
+        prevSnapshot?.report?.admin_ongkir_mandiri_bank_account_id ?? null
+      );
       const headerData = {
         created_by_names: resolvedCreator,
         submitted_by: user?.id || null,
@@ -2302,6 +2412,9 @@ class CashierReport {
         cash_shift2: round2(payload.cash_shift2),
         endorse_entertaint_total: round2(endorseTotal),
         admin_pesanan_total: round2(adminPesananTotal),
+        admin_ongkir_bca_bank_account_id: adminOngkirBcaBankAccountId,
+        admin_ongkir_bca_c1_bank_account_id: adminOngkirBcaC1BankAccountId,
+        admin_ongkir_mandiri_bank_account_id: adminOngkirMandiriBankAccountId,
         hpp_daily_override: toNullableNum(payload.hpp_daily_override),
         operasional_daily_override: toNullableNum(payload.operasional_daily_override),
         ayam_dioven_ekor: getLegacyQty('ayam_dioven', 1, payload.ayam_dioven_ekor),
@@ -2329,6 +2442,8 @@ class CashierReport {
              omzet_sales_app = ?, omzet_sales_cashier = ?, omzet_sales_notes = ?, omzet_sales_lampiran = ?,
              cash_omzet = ?, cash_shift1 = ?, cash_shift2 = ?,
              endorse_entertaint_total = ?, admin_pesanan_total = ?,
+             admin_ongkir_bca_bank_account_id = ?, admin_ongkir_bca_c1_bank_account_id = ?,
+             admin_ongkir_mandiri_bank_account_id = ?,
              hpp_daily_override = ?, operasional_daily_override = ?,
              ayam_dioven_ekor = ?, ayam_dioven_potong = ?,
              ayam_dijual_ekor = ?, ayam_dijual_potong = ?,
@@ -2344,6 +2459,8 @@ class CashierReport {
             headerData.omzet_sales_app, headerData.omzet_sales_cashier, headerData.omzet_sales_notes, headerData.omzet_sales_lampiran,
             headerData.cash_omzet, headerData.cash_shift1, headerData.cash_shift2,
             headerData.endorse_entertaint_total, headerData.admin_pesanan_total,
+            headerData.admin_ongkir_bca_bank_account_id, headerData.admin_ongkir_bca_c1_bank_account_id,
+            headerData.admin_ongkir_mandiri_bank_account_id,
             headerData.hpp_daily_override, headerData.operasional_daily_override,
             headerData.ayam_dioven_ekor, headerData.ayam_dioven_potong,
             headerData.ayam_dijual_ekor, headerData.ayam_dijual_potong,
@@ -2363,6 +2480,8 @@ class CashierReport {
              omzet_sales_app, omzet_sales_cashier, omzet_sales_notes, omzet_sales_lampiran,
              cash_omzet, cash_shift1, cash_shift2,
              endorse_entertaint_total, admin_pesanan_total,
+             admin_ongkir_bca_bank_account_id, admin_ongkir_bca_c1_bank_account_id,
+             admin_ongkir_mandiri_bank_account_id,
              hpp_daily_override, operasional_daily_override,
              ayam_dioven_ekor, ayam_dioven_potong,
              ayam_dijual_ekor, ayam_dijual_potong,
@@ -2371,13 +2490,15 @@ class CashierReport {
              kambing_dijual_ekor, kambing_dijual_potong,
              kambing_kecil_ekor, kambing_kecil_potong,
              kasir_notes, auto_sync_omzet
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             branchId, dateStr, headerData.created_by_names, headerData.submitted_by, headerData.status,
             headerData.total_customer, headerData.apc, headerData.omzet_gross, headerData.pb1_amount, headerData.pb1_notes, headerData.pb1_app_amount, headerData.omzet_net,
             headerData.omzet_sales_app, headerData.omzet_sales_cashier, headerData.omzet_sales_notes, headerData.omzet_sales_lampiran,
             headerData.cash_omzet, headerData.cash_shift1, headerData.cash_shift2,
             headerData.endorse_entertaint_total, headerData.admin_pesanan_total,
+            headerData.admin_ongkir_bca_bank_account_id, headerData.admin_ongkir_bca_c1_bank_account_id,
+            headerData.admin_ongkir_mandiri_bank_account_id,
             headerData.hpp_daily_override, headerData.operasional_daily_override,
             headerData.ayam_dioven_ekor, headerData.ayam_dioven_potong,
             headerData.ayam_dijual_ekor, headerData.ayam_dijual_potong,

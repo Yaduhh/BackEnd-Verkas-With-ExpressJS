@@ -42,6 +42,34 @@ const DP_DEPOSIT_DEDUP_SQL = `
   )
 `;
 
+// Admin pesanan ongkir harus di-skip kalau order-nya sudah punya pasangan DP deposit.
+// Referensi DP deposit di Pesan-BosGiL memakai suffix _dep / _dep_dp / _dep_lunas.
+const ADMIN_ONGKIR_NO_LINKED_DP_SQL = `
+  NOT EXISTS (
+    SELECT 1
+    FROM cashier_report_orders dep
+    JOIN cashier_daily_reports dep_cdr ON dep_cdr.id = dep.report_id
+    WHERE dep.order_section = 'dp_deposit'
+      AND dep_cdr.branch_id = cdr.branch_id
+      AND dep.external_reference_id IN (
+        cro.external_reference_id,
+        CONCAT(cro.external_reference_id, '_dep'),
+        CONCAT(cro.external_reference_id, '_dep_dp'),
+        CONCAT(cro.external_reference_id, '_dep_lunas')
+      )
+  )
+`;
+
+const ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL = `
+  CASE
+    WHEN JSON_VALID(cro.extra_data) THEN COALESCE(
+      CAST(JSON_UNQUOTE(JSON_EXTRACT(cro.extra_data, '$.ongkir_bca_c1_amount')) AS DECIMAL(15,2)),
+      0
+    )
+    ELSE 0
+  END
+`;
+
 let columnsReadyPromise = null;
 
 async function ensureInitialBalanceColumns() {
@@ -160,6 +188,45 @@ const BALANCE_SQL = `
                AND cdr.status != 'draft'
                AND ${DP_DEPOSIT_DEDUP_SQL}
                AND (ba.initial_balance_date IS NULL OR ${DP_DEPOSIT_DATE_SQL} >= ba.initial_balance_date)),
+            0
+          )
+          +
+          COALESCE(
+            (SELECT SUM(cro.ongkir_bca_amount)
+             FROM cashier_report_orders cro
+             JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+             WHERE cdr.admin_ongkir_bca_bank_account_id = ba.id
+               AND cdr.status <> 'draft'
+               AND cro.order_section = 'admin_pesanan'
+               AND cro.ongkir_bca_amount > 0
+               AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
+               AND (ba.initial_balance_date IS NULL OR cdr.report_date >= ba.initial_balance_date)),
+            0
+          )
+          +
+          COALESCE(
+            (SELECT SUM(${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL})
+             FROM cashier_report_orders cro
+             JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+             WHERE cdr.admin_ongkir_bca_c1_bank_account_id = ba.id
+               AND cdr.status <> 'draft'
+               AND cro.order_section = 'admin_pesanan'
+               AND ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0
+               AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
+               AND (ba.initial_balance_date IS NULL OR cdr.report_date >= ba.initial_balance_date)),
+            0
+          )
+          +
+          COALESCE(
+            (SELECT SUM(cro.ongkir_mandiri_amount)
+             FROM cashier_report_orders cro
+             JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+             WHERE cdr.admin_ongkir_mandiri_bank_account_id = ba.id
+               AND cdr.status <> 'draft'
+               AND cro.order_section = 'admin_pesanan'
+               AND cro.ongkir_mandiri_amount > 0
+               AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
+               AND (ba.initial_balance_date IS NULL OR cdr.report_date >= ba.initial_balance_date)),
             0
           )
           -
@@ -713,6 +780,43 @@ class BankAccount {
     if (validFilterBranchId) dpDepositParams.push(validFilterBranchId);
     const [dpDeposits] = await query(dpDepositSummarySql, dpDepositParams);
 
+    // 2c. Admin Pesanan Ongkir Bank Credits (hanya order tanpa pasangan DP deposit)
+    const adminOngkirSummarySql = `
+      SELECT
+        COALESCE(SUM(CASE WHEN cdr.admin_ongkir_bca_bank_account_id = ? AND cro.ongkir_bca_amount > 0
+          THEN cro.ongkir_bca_amount ELSE 0 END), 0) as bca_total,
+        COALESCE(SUM(CASE WHEN cdr.admin_ongkir_mandiri_bank_account_id = ? AND cro.ongkir_mandiri_amount > 0
+          THEN cro.ongkir_mandiri_amount ELSE 0 END), 0) as mandiri_total,
+        COUNT(DISTINCT CASE WHEN cdr.admin_ongkir_bca_bank_account_id = ? AND cro.ongkir_bca_amount > 0
+          THEN cdr.id END) as bca_count,
+        COUNT(DISTINCT CASE WHEN cdr.admin_ongkir_mandiri_bank_account_id = ? AND cro.ongkir_mandiri_amount > 0
+          THEN cdr.id END) as mandiri_count,
+        COALESCE(SUM(CASE WHEN cdr.admin_ongkir_bca_c1_bank_account_id = ? AND ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0
+          THEN ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} ELSE 0 END), 0) as bca_c1_total,
+        COUNT(DISTINCT CASE WHEN cdr.admin_ongkir_bca_c1_bank_account_id = ? AND ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0
+          THEN cdr.id END) as bca_c1_count
+      FROM cashier_report_orders cro
+      JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+      WHERE cro.order_section = 'admin_pesanan'
+        AND cdr.status <> 'draft'
+        AND (cro.ongkir_bca_amount > 0 OR cro.ongkir_mandiri_amount > 0 OR ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0)
+        AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
+        ${cutoffDate ? 'AND cdr.report_date >= ?' : ''}
+        ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
+    `;
+    const adminOngkirParams = [id, id, id, id, id, id];
+    if (cutoffDate) adminOngkirParams.push(cutoffDate);
+    if (validFilterBranchId) adminOngkirParams.push(validFilterBranchId);
+    const [adminOngkirSummary] = await query(adminOngkirSummarySql, adminOngkirParams);
+    const adminOngkirTotal =
+      Number(adminOngkirSummary?.bca_total || 0) +
+      Number(adminOngkirSummary?.mandiri_total || 0) +
+      Number(adminOngkirSummary?.bca_c1_total || 0);
+    const adminOngkirCount =
+      Number(adminOngkirSummary?.bca_count || 0) +
+      Number(adminOngkirSummary?.mandiri_count || 0) +
+      Number(adminOngkirSummary?.bca_c1_count || 0);
+
     // 3. Operational Expenses Summary (respects cut-off date when set)
     const expensesSql = `
       SELECT 
@@ -856,7 +960,11 @@ class BankAccount {
     const allocations = await query(allocationsSql, allocationsParams);
 
     const totalAllocations = allocations.reduce((sum, a) => sum + Number(a.allocated_amount || 0), 0);
-    const totalIncome = Number(directIncome.total) + Number(incomeDetails.total) + Number(dpDeposits.total || 0);
+    const totalIncome =
+      Number(directIncome.total) +
+      Number(incomeDetails.total) +
+      Number(dpDeposits.total || 0) +
+      adminOngkirTotal;
     const totalExpense = Number(expenses.total) + Number(pettyCashExpenses.total);
     const totalExpenseCount = Number(expenses.count || 0) + Number(pettyCashExpenses.count || 0);
     const totalTransferIn = Number(transfersIn.total) + Number(pettyCashTopupsIn.total);
@@ -996,6 +1104,114 @@ class BankAccount {
       dpDepositQuery += ` AND ${DP_DEPOSIT_DATE_SQL} <= ?`;
       dpDepositMutParams.push(endDate);
     }
+
+    const adminOngkirBcaMutQuery = `
+      SELECT
+        CONCAT('admin_ongkir_bca_', cdr.id) as unique_id,
+        cdr.id as reference_id,
+        'admin_ongkir' as source_type,
+        'income' as mutation_type,
+        COALESCE(SUM(cro.ongkir_bca_amount), 0) as amount,
+        DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as date,
+        DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date,
+        cdr.created_at,
+        'Ongkir Admin via BCA' as category_name,
+        CAST(CONCAT('Ongkir via BCA - ', COUNT(*), ' order') AS CHAR) as description,
+        cdr.created_by_names as user_name,
+        NULL as lampiran,
+        NULL as from_account_name,
+        NULL as to_account_name,
+        cdr.branch_id,
+        br.name as branch_name
+      FROM cashier_report_orders cro
+      JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+      LEFT JOIN branches br ON br.id = cdr.branch_id
+      WHERE cdr.admin_ongkir_bca_bank_account_id = ?
+        AND cdr.status <> 'draft'
+        AND cro.order_section = 'admin_pesanan'
+        AND cro.ongkir_bca_amount > 0
+        AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
+        ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
+        ${startDate ? 'AND cdr.report_date >= ?' : ''}
+        ${endDate ? 'AND cdr.report_date <= ?' : ''}
+      GROUP BY cdr.id, cdr.report_date, cdr.created_at, cdr.created_by_names, cdr.branch_id, br.name
+    `;
+    const adminOngkirBcaMutParams = [id];
+    if (validFilterBranchId) adminOngkirBcaMutParams.push(validFilterBranchId);
+    if (startDate) adminOngkirBcaMutParams.push(startDate);
+    if (endDate) adminOngkirBcaMutParams.push(endDate);
+
+    const adminOngkirMandiriMutQuery = `
+      SELECT
+        CONCAT('admin_ongkir_mandiri_', cdr.id) as unique_id,
+        cdr.id as reference_id,
+        'admin_ongkir' as source_type,
+        'income' as mutation_type,
+        COALESCE(SUM(cro.ongkir_mandiri_amount), 0) as amount,
+        DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as date,
+        DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date,
+        cdr.created_at,
+        'Ongkir Admin via Mandiri' as category_name,
+        CAST(CONCAT('Ongkir via Mandiri - ', COUNT(*), ' order') AS CHAR) as description,
+        cdr.created_by_names as user_name,
+        NULL as lampiran,
+        NULL as from_account_name,
+        NULL as to_account_name,
+        cdr.branch_id,
+        br.name as branch_name
+      FROM cashier_report_orders cro
+      JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+      LEFT JOIN branches br ON br.id = cdr.branch_id
+      WHERE cdr.admin_ongkir_mandiri_bank_account_id = ?
+        AND cdr.status <> 'draft'
+        AND cro.order_section = 'admin_pesanan'
+        AND cro.ongkir_mandiri_amount > 0
+        AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
+        ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
+        ${startDate ? 'AND cdr.report_date >= ?' : ''}
+        ${endDate ? 'AND cdr.report_date <= ?' : ''}
+      GROUP BY cdr.id, cdr.report_date, cdr.created_at, cdr.created_by_names, cdr.branch_id, br.name
+    `;
+    const adminOngkirMandiriMutParams = [id];
+    if (validFilterBranchId) adminOngkirMandiriMutParams.push(validFilterBranchId);
+    if (startDate) adminOngkirMandiriMutParams.push(startDate);
+    if (endDate) adminOngkirMandiriMutParams.push(endDate);
+
+    const adminOngkirBcaC1MutQuery = `
+      SELECT
+        CONCAT('admin_ongkir_bca_c1_', cdr.id) as unique_id,
+        cdr.id as reference_id,
+        'admin_ongkir' as source_type,
+        'income' as mutation_type,
+        COALESCE(SUM(${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL}), 0) as amount,
+        DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as date,
+        DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date,
+        cdr.created_at,
+        'Ongkir Admin via BCA C1' as category_name,
+        CAST(CONCAT('Ongkir via BCA C1 - ', COUNT(*), ' order') AS CHAR) as description,
+        cdr.created_by_names as user_name,
+        NULL as lampiran,
+        NULL as from_account_name,
+        NULL as to_account_name,
+        cdr.branch_id,
+        br.name as branch_name
+      FROM cashier_report_orders cro
+      JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+      LEFT JOIN branches br ON br.id = cdr.branch_id
+      WHERE cdr.admin_ongkir_bca_c1_bank_account_id = ?
+        AND cdr.status <> 'draft'
+        AND cro.order_section = 'admin_pesanan'
+        AND ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0
+        AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
+        ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
+        ${startDate ? 'AND cdr.report_date >= ?' : ''}
+        ${endDate ? 'AND cdr.report_date <= ?' : ''}
+      GROUP BY cdr.id, cdr.report_date, cdr.created_at, cdr.created_by_names, cdr.branch_id, br.name
+    `;
+    const adminOngkirBcaC1MutParams = [id];
+    if (validFilterBranchId) adminOngkirBcaC1MutParams.push(validFilterBranchId);
+    if (startDate) adminOngkirBcaC1MutParams.push(startDate);
+    if (endDate) adminOngkirBcaC1MutParams.push(endDate);
 
     let ftQuery = `
       SELECT 
@@ -1165,7 +1381,7 @@ class BankAccount {
     // Per-branch net contribution breakdown (useful for shared accounts, including savings)
     let branchBreakdown = [];
     if (account.is_shared && Array.isArray(account.shared_branches) && account.shared_branches.length > 1) {
-      const [bIncDir, bIncDet, bDpDep, bExp, bPcExp, bFtIn, bPcTopupIn, bFtOut, bPcTopupOut, bSavingsAlloc] = await Promise.all([
+      const [bIncDir, bIncDet, bDpDep, bAdminOngkir, bExp, bPcExp, bFtIn, bPcTopupIn, bFtOut, bPcTopupOut, bSavingsAlloc] = await Promise.all([
         query(
           `SELECT t.branch_id, COALESCE(SUM(CASE WHEN (t.is_debt_payment = 1 OR t.is_debt_payment = true) THEN COALESCE(t.paid_amount, 0) ELSE t.amount END), 0) as total
            FROM transactions t
@@ -1196,6 +1412,21 @@ class BankAccount {
            ${cutoffDate ? `AND ${DP_DEPOSIT_DATE_SQL} >= ?` : ''}
            GROUP BY cdr.branch_id`,
           cutoffDate ? [id, cutoffDate] : [id]
+        ),
+        query(
+          `SELECT cdr.branch_id,
+             COALESCE(SUM(CASE WHEN cdr.admin_ongkir_bca_bank_account_id = ? THEN cro.ongkir_bca_amount ELSE 0 END), 0) as total_bca,
+             COALESCE(SUM(CASE WHEN cdr.admin_ongkir_bca_c1_bank_account_id = ? THEN ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} ELSE 0 END), 0) as total_bca_c1,
+             COALESCE(SUM(CASE WHEN cdr.admin_ongkir_mandiri_bank_account_id = ? THEN cro.ongkir_mandiri_amount ELSE 0 END), 0) as total_mandiri
+           FROM cashier_report_orders cro
+           JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+           WHERE cro.order_section = 'admin_pesanan'
+             AND cdr.status <> 'draft'
+             AND (cro.ongkir_bca_amount > 0 OR cro.ongkir_mandiri_amount > 0 OR ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0)
+             AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
+             ${cutoffDate ? 'AND cdr.report_date >= ?' : ''}
+           GROUP BY cdr.branch_id`,
+          cutoffDate ? [id, id, id, cutoffDate] : [id, id, id]
         ),
         query(
           `SELECT t.branch_id, COALESCE(SUM(t.amount), 0) as total
@@ -1272,6 +1503,12 @@ class BankAccount {
       const mIncDir = toMap(bIncDir);
       const mIncDet = toMap(bIncDet);
       const mDpDep = toMap(bDpDep);
+      const mAdminOngkir = new Map(
+        (bAdminOngkir || []).map((r) => [
+          Number(r.branch_id),
+          Number(r.total_bca || 0) + Number(r.total_bca_c1 || 0) + Number(r.total_mandiri || 0)
+        ])
+      );
       const mExp = toMap(bExp);
       const mPcExp = toMap(bPcExp);
       const mFtIn = toMap(bFtIn);
@@ -1283,7 +1520,11 @@ class BankAccount {
 
       branchBreakdown = account.shared_branches.map((sb) => {
         const bId = Number(sb.id);
-        const inc = (mIncDir.get(bId) || 0) + (mIncDet.get(bId) || 0) + (mDpDep.get(bId) || 0);
+        const inc =
+          (mIncDir.get(bId) || 0) +
+          (mIncDet.get(bId) || 0) +
+          (mDpDep.get(bId) || 0) +
+          (mAdminOngkir.get(bId) || 0);
         const exp = (mExp.get(bId) || 0) + (mPcExp.get(bId) || 0);
         const trIn = (mFtIn.get(bId) || 0) + (mPcTopupIn.get(bId) || 0);
         const trOut = (mFtOut.get(bId) || 0) + (mPcTopupOut.get(bId) || 0);
@@ -1304,17 +1545,42 @@ class BankAccount {
       });
     }
 
-    const [txResults, tidResults, dpDepResults, ftResults, pctResults, pctTopupResults, pctTopupOutResults] = await Promise.all([
+    const [
+      txResults,
+      tidResults,
+      dpDepResults,
+      adminOngkirBcaResults,
+      adminOngkirBcaC1Results,
+      adminOngkirMandiriResults,
+      ftResults,
+      pctResults,
+      pctTopupResults,
+      pctTopupOutResults
+    ] = await Promise.all([
       query(txQuery, txParams),
       query(tidQuery, tidParams),
       query(dpDepositQuery, dpDepositMutParams),
+      query(adminOngkirBcaMutQuery, adminOngkirBcaMutParams),
+      query(adminOngkirBcaC1MutQuery, adminOngkirBcaC1MutParams),
+      query(adminOngkirMandiriMutQuery, adminOngkirMandiriMutParams),
       query(ftQuery, ftParams),
       query(pctQuery, pctParams),
       query(pctTopupQuery, pctTopupParams),
       query(pctTopupOutQuery, pctTopupOutParams)
     ]);
 
-    let allMutations = [...txResults, ...tidResults, ...dpDepResults, ...ftResults, ...pctResults, ...pctTopupResults, ...pctTopupOutResults];
+    let allMutations = [
+      ...txResults,
+      ...tidResults,
+      ...dpDepResults,
+      ...adminOngkirBcaResults,
+      ...adminOngkirBcaC1Results,
+      ...adminOngkirMandiriResults,
+      ...ftResults,
+      ...pctResults,
+      ...pctTopupResults,
+      ...pctTopupOutResults
+    ];
 
     // Filter by search (before type tab so stats cards reflect search + date range consistently)
     const trimmedSearch = (search || '').trim().toLowerCase();
@@ -1432,6 +1698,8 @@ class BankAccount {
         total_income_details: Number(incomeDetails.total),
         income_details_count: incomeDetails.count,
         dp_deposit_count: Number(dpDeposits.count || 0),
+        admin_ongkir_count: adminOngkirCount,
+        total_admin_ongkir: adminOngkirTotal,
         income_count: statsIncomeCount,
         total_income: hasFlowFilter ? statsIncome : totalIncome,
         total_expense: hasFlowFilter ? statsExpense : totalExpense,
@@ -1445,7 +1713,7 @@ class BankAccount {
         filtered_net_balance: (statsIncome + statsTransferIn) - (statsExpense + statsTransferOut),
         balance_total_inflow: totalIncome + totalTransferIn,
         balance_total_outflow: totalExpense + totalTransferOut,
-        balance_mutation_count: Number(directIncome.count || 0) + Number(incomeDetails.count || 0) + Number(dpDeposits.count || 0) + totalExpenseCount + totalTransferInCount + totalTransferOutCount,
+        balance_mutation_count: Number(directIncome.count || 0) + Number(incomeDetails.count || 0) + Number(dpDeposits.count || 0) + adminOngkirCount + totalExpenseCount + totalTransferInCount + totalTransferOutCount,
         calculated_balance: calculatedBalance,
         current_balance: calculatedBalance,
         total_allocations: totalAllocations,
