@@ -91,7 +91,8 @@ async function resolveAdminOngkirBankAccountId(conn, branchId, rawId) {
     err.statusCode = 400;
     throw err;
   }
-  const [rows] = await conn.execute(
+  const exec = conn ? (sql, p) => conn.execute(sql, p).then(([r]) => r) : query;
+  const rows = await exec(
     `SELECT ba.id
      FROM bank_accounts ba
      WHERE ba.id = ?
@@ -764,7 +765,10 @@ class CashierReport {
   static async getBranchConfig(branchId, conn = null) {
     const exec = conn ? (sql, p) => conn.execute(sql, p).then(([r]) => r) : query;
     const rows = await exec(
-      `SELECT id, name, cashier_order_template, cashier_show_sold_items, cashier_show_pesan_bosgil, cashier_show_offline_sales, cashier_show_hpp, cashier_show_entertain_goods, cashier_show_tc_apc, cashier_show_pb1
+      `SELECT id, name, cashier_order_template, cashier_show_sold_items, cashier_show_pesan_bosgil, cashier_show_offline_sales, cashier_show_hpp, cashier_show_entertain_goods, cashier_show_tc_apc, cashier_show_pb1,
+              cashier_default_ongkir_bca_bank_account_id,
+              cashier_default_ongkir_bca_c1_bank_account_id,
+              cashier_default_ongkir_mandiri_bank_account_id
        FROM branches WHERE id = ? LIMIT 1`,
       [branchId]
     );
@@ -783,11 +787,32 @@ class CashierReport {
       show_hpp: b?.cashier_show_hpp !== undefined ? Boolean(b.cashier_show_hpp) : true,
       show_entertain_goods: b?.cashier_show_entertain_goods !== undefined ? Boolean(b.cashier_show_entertain_goods) : true,
       show_tc_apc: b?.cashier_show_tc_apc !== undefined ? Boolean(b.cashier_show_tc_apc) : true,
-      show_pb1: b?.cashier_show_pb1 !== undefined ? Boolean(b.cashier_show_pb1) : true
+      show_pb1: b?.cashier_show_pb1 !== undefined ? Boolean(b.cashier_show_pb1) : true,
+      default_admin_ongkir_bca_bank_account_id: b?.cashier_default_ongkir_bca_bank_account_id
+        ? Number(b.cashier_default_ongkir_bca_bank_account_id)
+        : null,
+      default_admin_ongkir_bca_c1_bank_account_id: b?.cashier_default_ongkir_bca_c1_bank_account_id
+        ? Number(b.cashier_default_ongkir_bca_c1_bank_account_id)
+        : null,
+      default_admin_ongkir_mandiri_bank_account_id: b?.cashier_default_ongkir_mandiri_bank_account_id
+        ? Number(b.cashier_default_ongkir_mandiri_bank_account_id)
+        : null
     };
   }
 
-  static async updateBranchConfig(branchId, { order_template, show_sold_items, show_pesan_bosgil, show_offline_sales, show_hpp, show_entertain_goods, show_tc_apc, show_pb1 }) {
+  static async updateBranchConfig(branchId, {
+    order_template,
+    show_sold_items,
+    show_pesan_bosgil,
+    show_offline_sales,
+    show_hpp,
+    show_entertain_goods,
+    show_tc_apc,
+    show_pb1,
+    default_admin_ongkir_bca_bank_account_id,
+    default_admin_ongkir_bca_c1_bank_account_id,
+    default_admin_ongkir_mandiri_bank_account_id
+  }) {
     const validTemplates = ['outlet', 'toko_online'];
     const updates = [];
     const params = [];
@@ -828,6 +853,21 @@ class CashierReport {
     if (show_pb1 !== undefined) {
       updates.push('cashier_show_pb1 = ?');
       params.push(show_pb1 ? 1 : 0);
+    }
+    if (default_admin_ongkir_bca_bank_account_id !== undefined) {
+      const resolvedId = await resolveAdminOngkirBankAccountId(null, branchId, default_admin_ongkir_bca_bank_account_id);
+      updates.push('cashier_default_ongkir_bca_bank_account_id = ?');
+      params.push(resolvedId);
+    }
+    if (default_admin_ongkir_bca_c1_bank_account_id !== undefined) {
+      const resolvedId = await resolveAdminOngkirBankAccountId(null, branchId, default_admin_ongkir_bca_c1_bank_account_id);
+      updates.push('cashier_default_ongkir_bca_c1_bank_account_id = ?');
+      params.push(resolvedId);
+    }
+    if (default_admin_ongkir_mandiri_bank_account_id !== undefined) {
+      const resolvedId = await resolveAdminOngkirBankAccountId(null, branchId, default_admin_ongkir_mandiri_bank_account_id);
+      updates.push('cashier_default_ongkir_mandiri_bank_account_id = ?');
+      params.push(resolvedId);
     }
 
     if (updates.length > 0) {

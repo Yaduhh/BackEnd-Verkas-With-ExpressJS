@@ -70,6 +70,10 @@ const ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL = `
   END
 `;
 
+const ADMIN_ONGKIR_BCA_BANK_SQL = `COALESCE(cdr.admin_ongkir_bca_bank_account_id, br_ongkir.cashier_default_ongkir_bca_bank_account_id)`;
+const ADMIN_ONGKIR_BCA_C1_BANK_SQL = `COALESCE(cdr.admin_ongkir_bca_c1_bank_account_id, br_ongkir.cashier_default_ongkir_bca_c1_bank_account_id)`;
+const ADMIN_ONGKIR_MANDIRI_BANK_SQL = `COALESCE(cdr.admin_ongkir_mandiri_bank_account_id, br_ongkir.cashier_default_ongkir_mandiri_bank_account_id)`;
+
 let columnsReadyPromise = null;
 
 async function ensureInitialBalanceColumns() {
@@ -195,7 +199,8 @@ const BALANCE_SQL = `
             (SELECT SUM(cro.ongkir_bca_amount)
              FROM cashier_report_orders cro
              JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
-             WHERE cdr.admin_ongkir_bca_bank_account_id = ba.id
+             LEFT JOIN branches br_ongkir ON br_ongkir.id = cdr.branch_id
+             WHERE ${ADMIN_ONGKIR_BCA_BANK_SQL} = ba.id
                AND cdr.status <> 'draft'
                AND cro.order_section = 'admin_pesanan'
                AND cro.ongkir_bca_amount > 0
@@ -208,7 +213,8 @@ const BALANCE_SQL = `
             (SELECT SUM(${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL})
              FROM cashier_report_orders cro
              JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
-             WHERE cdr.admin_ongkir_bca_c1_bank_account_id = ba.id
+             LEFT JOIN branches br_ongkir ON br_ongkir.id = cdr.branch_id
+             WHERE ${ADMIN_ONGKIR_BCA_C1_BANK_SQL} = ba.id
                AND cdr.status <> 'draft'
                AND cro.order_section = 'admin_pesanan'
                AND ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0
@@ -221,7 +227,8 @@ const BALANCE_SQL = `
             (SELECT SUM(cro.ongkir_mandiri_amount)
              FROM cashier_report_orders cro
              JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
-             WHERE cdr.admin_ongkir_mandiri_bank_account_id = ba.id
+             LEFT JOIN branches br_ongkir ON br_ongkir.id = cdr.branch_id
+             WHERE ${ADMIN_ONGKIR_MANDIRI_BANK_SQL} = ba.id
                AND cdr.status <> 'draft'
                AND cro.order_section = 'admin_pesanan'
                AND cro.ongkir_mandiri_amount > 0
@@ -371,7 +378,7 @@ class BankAccount {
     }
   }
 
-  static async findAll(branchId, type = null) {
+  static async findAll(branchId, type = null, { includeInactive = false } = {}) {
     await ensureInitialBalanceColumns();
     await ensurePettyCashLockColumn();
 
@@ -398,7 +405,9 @@ class BankAccount {
         ${BALANCE_SQL}
       FROM bank_accounts ba
       LEFT JOIN branches b ON ba.branch_id = b.id
-      WHERE ${ACCESSIBLE_ACCOUNT_CLAUSE('ba')} AND ba.is_active = 1
+      WHERE ${ACCESSIBLE_ACCOUNT_CLAUSE('ba')}
+        AND COALESCE(ba.status_deleted, 0) = 0
+        ${includeInactive ? '' : 'AND ba.is_active = 1'}
     `;
     const params = [branchId, branchId];
 
@@ -418,7 +427,7 @@ class BankAccount {
     return await this._attachSharedBranches(rows);
   }
 
-  static async findByGroup(branchIds = [], type = null) {
+  static async findByGroup(branchIds = [], type = null, { includeInactive = false } = {}) {
     await ensureInitialBalanceColumns();
     await ensurePettyCashLockColumn();
 
@@ -451,7 +460,8 @@ class BankAccount {
         ${BALANCE_SQL}
       FROM bank_accounts ba
       LEFT JOIN branches b ON ba.branch_id = b.id
-      WHERE ba.is_active = 1
+      WHERE COALESCE(ba.status_deleted, 0) = 0
+        ${includeInactive ? '' : 'AND ba.is_active = 1'}
         AND (
           ba.branch_id IN (${placeholders})
           OR EXISTS (
@@ -505,7 +515,7 @@ class BankAccount {
         ${BALANCE_SQL}
       FROM bank_accounts ba
       LEFT JOIN branches b ON ba.branch_id = b.id
-      WHERE ba.id = ?`,
+      WHERE ba.id = ? AND COALESCE(ba.status_deleted, 0) = 0`,
       [id]
     );
     if (!results[0]) return null;
@@ -549,7 +559,7 @@ class BankAccount {
 
   static async update(
     id,
-    { name, accountNumber, type, accountCategory, initialBalance, initialBalanceDate, initialBalanceNote, linkedPettyCashId, linkedPettyCashLockBank, sharedBranchIds }
+    { name, accountNumber, type, accountCategory, initialBalance, initialBalanceDate, initialBalanceNote, linkedPettyCashId, linkedPettyCashLockBank, sharedBranchIds, isActive }
   ) {
     await ensureInitialBalanceColumns();
     await ensurePettyCashLockColumn();
@@ -583,6 +593,12 @@ class BankAccount {
     if (accountCategory !== undefined && validCategories.includes(accountCategory)) {
       updates.push('account_category = ?');
       params.push(accountCategory);
+    }
+
+    if (isActive !== undefined) {
+      const activeFlag = isActive === true || isActive === 1 || isActive === '1' || isActive === 'true' ? 1 : 0;
+      updates.push('is_active = ?');
+      params.push(activeFlag);
     }
 
     if (isSavings) {
@@ -700,24 +716,51 @@ class BankAccount {
     return await this.findById(id);
   }
 
-  static async delete(id) {
-    await query('DELETE FROM bank_account_branches WHERE bank_account_id = ?', [id]);
-    return await query('DELETE FROM bank_accounts WHERE id = ?', [id]);
+  static async setActiveStatus(id, isActive) {
+    const existing = await this.findById(id);
+    if (!existing) return null;
+    const activeFlag = isActive === true || isActive === 1 || isActive === '1' || isActive === 'true' ? 1 : 0;
+    await query(
+      'UPDATE bank_accounts SET is_active = ? WHERE id = ? AND COALESCE(status_deleted, 0) = 0',
+      [activeFlag, id]
+    );
+    return await this.findById(id);
   }
 
-  static async getStatement(id, { startDate = null, endDate = null, type = 'all', search = '', branchId = null, page = 1, limit = 50 } = {}) {
-    const account = await this.findById(id);
-    if (!account) return null;
+  static async delete(id) {
+    // Soft delete terpisah dari status non-aktif (is_active = 0) agar integritas histori transaksi tetap terjaga
+    return await query(
+      'UPDATE bank_accounts SET status_deleted = 1, is_active = 0, deleted_at = NOW() WHERE id = ?',
+      [id]
+    );
+  }
 
-    const filterBranchId = branchId ? parseInt(branchId, 10) : null;
-    const validFilterBranchId = Number.isFinite(filterBranchId) && filterBranchId > 0 ? filterBranchId : null;
+  static async _getFlowTotals(id, { minDate = null, maxDate = null, maxDateExclusive = null, validFilterBranchId = null } = {}) {
+    const buildDateFilter = (dateExpr) => {
+      const clauses = [];
+      const params = [];
+      if (minDate) {
+        clauses.push(`AND ${dateExpr} >= ?`);
+        params.push(minDate);
+      }
+      if (maxDate) {
+        clauses.push(`AND ${dateExpr} <= ?`);
+        params.push(maxDate);
+      }
+      if (maxDateExclusive) {
+        clauses.push(`AND ${dateExpr} < ?`);
+        params.push(maxDateExclusive);
+      }
+      return { sql: clauses.join(' '), params };
+    };
 
-    const isSavings = account.type === 'savings';
-    const initialBalance = isSavings ? 0 : Number(account.initial_balance || 0);
-    const cutoffDate = !isSavings && account.initial_balance_date ? account.initial_balance_date : null;
-    const initialBalanceNote = !isSavings ? (account.initial_balance_note || null) : null;
+    const txDateFilter = buildDateFilter('DATE(t.transaction_date)');
+    const dpDateFilter = buildDateFilter(DP_DEPOSIT_DATE_SQL);
+    const cdrDateFilter = buildDateFilter('cdr.report_date');
+    const pctDateFilter = buildDateFilter('DATE(pct.transaction_date)');
+    const ftDateFilter = buildDateFilter('DATE(ft.transfer_date)');
 
-    // 1. Direct Income Summary (respects cut-off date when set)
+    // 1. Direct Income Summary
     const directIncomeSql = `
       SELECT 
         COALESCE(SUM(
@@ -732,19 +775,16 @@ class BankAccount {
         AND t.type = 'income'
         AND t.status_deleted = false
         AND (t.is_draft = false OR t.is_draft IS NULL)
-        ${cutoffDate ? 'AND DATE(t.transaction_date) >= ?' : ''}
+        ${txDateFilter.sql}
         ${validFilterBranchId ? 'AND t.branch_id = ?' : ''}
     `;
-    const directIncomeParams = [id];
-    if (cutoffDate) directIncomeParams.push(cutoffDate);
-    if (validFilterBranchId) directIncomeParams.push(validFilterBranchId);
-    const [directIncome] = await query(directIncomeSql, directIncomeParams);
+    const directIncomeParams = [id, ...txDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
-    // 2. Income Details Summary (Omzet kasir / apps — respects cut-off date when set, excludes DP channels)
+    // 2. Income Details Summary (Omzet kasir / apps — excludes DP channels)
     const incomeDetailsSql = `
       SELECT 
         COALESCE(SUM(CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE COALESCE(tid.amount_app, 0) END), 0) as total,
-        COUNT(DISTINCT tid.transaction_id) as count
+        COUNT(tid.id) as count
       FROM transaction_income_details tid
       JOIN transactions t ON tid.transaction_id = t.id
       LEFT JOIN payment_methods pm_tid ON tid.payment_method_id = pm_tid.id
@@ -752,15 +792,12 @@ class BankAccount {
         AND t.status_deleted = false
         AND (t.is_draft = false OR t.is_draft IS NULL)
         AND ${DP_METHOD_EXCLUDE_SQL}
-        ${cutoffDate ? 'AND DATE(t.transaction_date) >= ?' : ''}
+        ${txDateFilter.sql}
         ${validFilterBranchId ? 'AND t.branch_id = ?' : ''}
     `;
-    const incomeDetailsParams = [id];
-    if (cutoffDate) incomeDetailsParams.push(cutoffDate);
-    if (validFilterBranchId) incomeDetailsParams.push(validFilterBranchId);
-    const [incomeDetails] = await query(incomeDetailsSql, incomeDetailsParams);
+    const incomeDetailsParams = [id, ...txDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
-    // 2b. DP / Deposit Outlet Receipts Summary (Opsi 1: credits bank balance on DP transfer date)
+    // 2b. DP / Deposit Outlet Receipts Summary
     const dpDepositSummarySql = `
       SELECT
         COALESCE(SUM(${DP_DEPOSIT_RECEIVED_SQL}), 0) as total,
@@ -772,52 +809,39 @@ class BankAccount {
         AND cdr.status != 'draft'
         AND ${DP_DEPOSIT_DEDUP_SQL}
         AND (${DP_DEPOSIT_RECEIVED_SQL}) > 0
-        ${cutoffDate ? `AND ${DP_DEPOSIT_DATE_SQL} >= ?` : ''}
+        ${dpDateFilter.sql}
         ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
     `;
-    const dpDepositParams = [id];
-    if (cutoffDate) dpDepositParams.push(cutoffDate);
-    if (validFilterBranchId) dpDepositParams.push(validFilterBranchId);
-    const [dpDeposits] = await query(dpDepositSummarySql, dpDepositParams);
+    const dpDepositParams = [id, ...dpDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
     // 2c. Admin Pesanan Ongkir Bank Credits (hanya order tanpa pasangan DP deposit)
     const adminOngkirSummarySql = `
       SELECT
-        COALESCE(SUM(CASE WHEN cdr.admin_ongkir_bca_bank_account_id = ? AND cro.ongkir_bca_amount > 0
+        COALESCE(SUM(CASE WHEN ${ADMIN_ONGKIR_BCA_BANK_SQL} = ? AND cro.ongkir_bca_amount > 0
           THEN cro.ongkir_bca_amount ELSE 0 END), 0) as bca_total,
-        COALESCE(SUM(CASE WHEN cdr.admin_ongkir_mandiri_bank_account_id = ? AND cro.ongkir_mandiri_amount > 0
+        COALESCE(SUM(CASE WHEN ${ADMIN_ONGKIR_MANDIRI_BANK_SQL} = ? AND cro.ongkir_mandiri_amount > 0
           THEN cro.ongkir_mandiri_amount ELSE 0 END), 0) as mandiri_total,
-        COUNT(DISTINCT CASE WHEN cdr.admin_ongkir_bca_bank_account_id = ? AND cro.ongkir_bca_amount > 0
+        COUNT(DISTINCT CASE WHEN ${ADMIN_ONGKIR_BCA_BANK_SQL} = ? AND cro.ongkir_bca_amount > 0
           THEN cdr.id END) as bca_count,
-        COUNT(DISTINCT CASE WHEN cdr.admin_ongkir_mandiri_bank_account_id = ? AND cro.ongkir_mandiri_amount > 0
+        COUNT(DISTINCT CASE WHEN ${ADMIN_ONGKIR_MANDIRI_BANK_SQL} = ? AND cro.ongkir_mandiri_amount > 0
           THEN cdr.id END) as mandiri_count,
-        COALESCE(SUM(CASE WHEN cdr.admin_ongkir_bca_c1_bank_account_id = ? AND ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0
+        COALESCE(SUM(CASE WHEN ${ADMIN_ONGKIR_BCA_C1_BANK_SQL} = ? AND ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0
           THEN ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} ELSE 0 END), 0) as bca_c1_total,
-        COUNT(DISTINCT CASE WHEN cdr.admin_ongkir_bca_c1_bank_account_id = ? AND ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0
+        COUNT(DISTINCT CASE WHEN ${ADMIN_ONGKIR_BCA_C1_BANK_SQL} = ? AND ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0
           THEN cdr.id END) as bca_c1_count
       FROM cashier_report_orders cro
       JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+      LEFT JOIN branches br_ongkir ON br_ongkir.id = cdr.branch_id
       WHERE cro.order_section = 'admin_pesanan'
         AND cdr.status <> 'draft'
         AND (cro.ongkir_bca_amount > 0 OR cro.ongkir_mandiri_amount > 0 OR ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0)
         AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
-        ${cutoffDate ? 'AND cdr.report_date >= ?' : ''}
+        ${cdrDateFilter.sql}
         ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
     `;
-    const adminOngkirParams = [id, id, id, id, id, id];
-    if (cutoffDate) adminOngkirParams.push(cutoffDate);
-    if (validFilterBranchId) adminOngkirParams.push(validFilterBranchId);
-    const [adminOngkirSummary] = await query(adminOngkirSummarySql, adminOngkirParams);
-    const adminOngkirTotal =
-      Number(adminOngkirSummary?.bca_total || 0) +
-      Number(adminOngkirSummary?.mandiri_total || 0) +
-      Number(adminOngkirSummary?.bca_c1_total || 0);
-    const adminOngkirCount =
-      Number(adminOngkirSummary?.bca_count || 0) +
-      Number(adminOngkirSummary?.mandiri_count || 0) +
-      Number(adminOngkirSummary?.bca_c1_count || 0);
+    const adminOngkirParams = [id, id, id, id, id, id, ...cdrDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
-    // 3. Operational Expenses Summary (respects cut-off date when set)
+    // 3. Operational & Petty Cash Expenses Summary
     const expensesSql = `
       SELECT 
         COALESCE(SUM(t.amount), 0) as total,
@@ -827,12 +851,10 @@ class BankAccount {
         AND t.type = 'expense'
         AND t.status_deleted = false
         AND (t.is_draft = false OR t.is_draft IS NULL)
-        ${cutoffDate ? 'AND DATE(t.transaction_date) >= ?' : ''}
+        ${txDateFilter.sql}
         ${validFilterBranchId ? 'AND t.branch_id = ?' : ''}
     `;
-    const expensesParams = [id];
-    if (cutoffDate) expensesParams.push(cutoffDate);
-    if (validFilterBranchId) expensesParams.push(validFilterBranchId);
+    const expensesParams = [id, ...txDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
     const pettyCashExpensesSql = `
       SELECT
@@ -844,19 +866,12 @@ class BankAccount {
         AND pct.type = 'expense'
         AND pct.status_deleted = 0
         AND pc.status_deleted = 0
-        ${cutoffDate ? 'AND DATE(pct.transaction_date) >= ?' : ''}
+        ${pctDateFilter.sql}
         ${validFilterBranchId ? 'AND pct.branch_id = ?' : ''}
     `;
-    const pettyCashExpParams = [id];
-    if (cutoffDate) pettyCashExpParams.push(cutoffDate);
-    if (validFilterBranchId) pettyCashExpParams.push(validFilterBranchId);
+    const pettyCashExpParams = [id, ...pctDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
-    const [[expenses], [pettyCashExpenses]] = await Promise.all([
-      query(expensesSql, expensesParams),
-      query(pettyCashExpensesSql, pettyCashExpParams)
-    ]);
-
-    // 4. Fund Transfers & Linked Petty Cash Top-Ups Incoming Summary (respects cut-off date when set)
+    // 4. Fund Transfers & Linked Petty Cash Top-Ups Incoming Summary
     const transfersInSql = `
       SELECT 
         COALESCE(SUM(ft.amount), 0) as total,
@@ -864,12 +879,10 @@ class BankAccount {
       FROM fund_transfers ft
       WHERE ft.to_bank_account_id = ?
         AND ft.status_deleted = 0
-        ${cutoffDate ? 'AND DATE(ft.transfer_date) >= ?' : ''}
+        ${ftDateFilter.sql}
         ${validFilterBranchId ? 'AND ft.branch_id = ?' : ''}
     `;
-    const transfersInParams = [id];
-    if (cutoffDate) transfersInParams.push(cutoffDate);
-    if (validFilterBranchId) transfersInParams.push(validFilterBranchId);
+    const transfersInParams = [id, ...ftDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
     const pettyCashTopupsInSql = `
       SELECT
@@ -881,19 +894,12 @@ class BankAccount {
         AND pct.type = 'topup'
         AND pct.status_deleted = 0
         AND pc.status_deleted = 0
-        ${cutoffDate ? 'AND DATE(pct.transaction_date) >= ?' : ''}
+        ${pctDateFilter.sql}
         ${validFilterBranchId ? 'AND pct.branch_id = ?' : ''}
     `;
-    const pettyCashTopupParams = [id];
-    if (cutoffDate) pettyCashTopupParams.push(cutoffDate);
-    if (validFilterBranchId) pettyCashTopupParams.push(validFilterBranchId);
+    const pettyCashTopupParams = [id, ...pctDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
-    const [[transfersIn], [pettyCashTopupsIn]] = await Promise.all([
-      query(transfersInSql, transfersInParams),
-      query(pettyCashTopupsInSql, pettyCashTopupParams)
-    ]);
-
-    // 5. Fund Transfers Outgoing Summary (respects cut-off date when set)
+    // 5. Fund Transfers & Petty Cash Top-Ups Outgoing Summary
     const transfersOutSql = `
       SELECT 
         COALESCE(SUM(ft.amount), 0) as total,
@@ -901,12 +907,10 @@ class BankAccount {
       FROM fund_transfers ft
       WHERE ft.from_bank_account_id = ?
         AND ft.status_deleted = 0
-        ${cutoffDate ? 'AND DATE(ft.transfer_date) >= ?' : ''}
+        ${ftDateFilter.sql}
         ${validFilterBranchId ? 'AND ft.branch_id = ?' : ''}
     `;
-    const transfersOutParams = [id];
-    if (cutoffDate) transfersOutParams.push(cutoffDate);
-    if (validFilterBranchId) transfersOutParams.push(validFilterBranchId);
+    const transfersOutParams = [id, ...ftDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
     const pettyCashTopupsOutSql = `
       SELECT
@@ -918,17 +922,128 @@ class BankAccount {
         AND pct.type = 'topup'
         AND pct.status_deleted = 0
         AND pc.status_deleted = 0
-        ${cutoffDate ? 'AND DATE(pct.transaction_date) >= ?' : ''}
+        ${pctDateFilter.sql}
         ${validFilterBranchId ? 'AND pct.branch_id = ?' : ''}
     `;
-    const pettyCashTopupOutParams = [id];
-    if (cutoffDate) pettyCashTopupOutParams.push(cutoffDate);
-    if (validFilterBranchId) pettyCashTopupOutParams.push(validFilterBranchId);
+    const pettyCashTopupOutParams = [id, ...pctDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
-    const [[transfersOut], [pettyCashTopupsOut]] = await Promise.all([
+    const [
+      [directIncome],
+      [incomeDetails],
+      [dpDeposits],
+      [adminOngkirSummary],
+      [expenses],
+      [pettyCashExpenses],
+      [transfersIn],
+      [pettyCashTopupsIn],
+      [transfersOut],
+      [pettyCashTopupsOut]
+    ] = await Promise.all([
+      query(directIncomeSql, directIncomeParams),
+      query(incomeDetailsSql, incomeDetailsParams),
+      query(dpDepositSummarySql, dpDepositParams),
+      query(adminOngkirSummarySql, adminOngkirParams),
+      query(expensesSql, expensesParams),
+      query(pettyCashExpensesSql, pettyCashExpParams),
+      query(transfersInSql, transfersInParams),
+      query(pettyCashTopupsInSql, pettyCashTopupParams),
       query(transfersOutSql, transfersOutParams),
       query(pettyCashTopupsOutSql, pettyCashTopupOutParams)
     ]);
+
+    const adminOngkirTotal =
+      Number(adminOngkirSummary?.bca_total || 0) +
+      Number(adminOngkirSummary?.mandiri_total || 0) +
+      Number(adminOngkirSummary?.bca_c1_total || 0);
+    const adminOngkirCount =
+      Number(adminOngkirSummary?.bca_count || 0) +
+      Number(adminOngkirSummary?.mandiri_count || 0) +
+      Number(adminOngkirSummary?.bca_c1_count || 0);
+
+    const totalIncome =
+      Number(directIncome?.total || 0) +
+      Number(incomeDetails?.total || 0) +
+      Number(dpDeposits?.total || 0) +
+      adminOngkirTotal;
+    const totalExpense = Number(expenses?.total || 0) + Number(pettyCashExpenses?.total || 0);
+    const totalExpenseCount = Number(expenses?.count || 0) + Number(pettyCashExpenses?.count || 0);
+    const totalTransferIn = Number(transfersIn?.total || 0) + Number(pettyCashTopupsIn?.total || 0);
+    const totalTransferInCount = Number(transfersIn?.count || 0) + Number(pettyCashTopupsIn?.count || 0);
+    const totalTransferOut = Number(transfersOut?.total || 0) + Number(pettyCashTopupsOut?.total || 0);
+    const totalTransferOutCount = Number(transfersOut?.count || 0) + Number(pettyCashTopupsOut?.count || 0);
+
+    return {
+      directIncome: { total: Number(directIncome?.total || 0), count: Number(directIncome?.count || 0) },
+      incomeDetails: { total: Number(incomeDetails?.total || 0), count: Number(incomeDetails?.count || 0) },
+      dpDeposits: { total: Number(dpDeposits?.total || 0), count: Number(dpDeposits?.count || 0) },
+      adminOngkirTotal,
+      adminOngkirCount,
+      totalIncome,
+      totalExpense,
+      totalExpenseCount,
+      totalTransferIn,
+      totalTransferInCount,
+      totalTransferOut,
+      totalTransferOutCount,
+      totalInflow: totalIncome + totalTransferIn,
+      totalOutflow: totalExpense + totalTransferOut
+    };
+  }
+
+  static async getStatement(id, { startDate = null, endDate = null, type = 'all', search = '', branchId = null, page = 1, limit = 50 } = {}) {
+    const account = await this.findById(id);
+    if (!account) return null;
+
+    const normalizedStartDate = normalizeDateOnly(startDate);
+    const normalizedEndDate = normalizeDateOnly(endDate);
+    const filterBranchId = branchId ? parseInt(branchId, 10) : null;
+    const validFilterBranchId = Number.isFinite(filterBranchId) && filterBranchId > 0 ? filterBranchId : null;
+
+    const isSavings = account.type === 'savings';
+    const initialBalance = isSavings ? 0 : Number(account.initial_balance || 0);
+    const cutoffDate = !isSavings && account.initial_balance_date ? normalizeDateOnly(account.initial_balance_date) : null;
+    const initialBalanceNote = !isSavings ? (account.initial_balance_note || null) : null;
+
+    const hasDateFilter = Boolean(normalizedStartDate || normalizedEndDate);
+    const trimmedSearch = (search || '').trim().toLowerCase();
+    const hasSearchFilter = trimmedSearch !== '';
+    const hasFlowFilter = hasDateFilter || hasSearchFilter;
+    const isPreCutoffPeriod = Boolean(!isSavings && cutoffDate && normalizedEndDate && normalizedEndDate < cutoffDate);
+    const needOpeningDelta = Boolean(
+      !isSavings &&
+      !isPreCutoffPeriod &&
+      normalizedStartDate &&
+      (!cutoffDate || normalizedStartDate > cutoffDate)
+    );
+    const effectivePeriodStart = !isSavings && !isPreCutoffPeriod
+      ? (cutoffDate && (!normalizedStartDate || normalizedStartDate < cutoffDate) ? cutoffDate : (normalizedStartDate || cutoffDate))
+      : normalizedStartDate;
+
+    // 1-5. All-time post-cutoff flow totals + optional opening delta & date-period flow (for running balance)
+    const [baseFlow, openingFlow, boundedPeriodFlow] = await Promise.all([
+      this._getFlowTotals(id, { minDate: cutoffDate, validFilterBranchId }),
+      needOpeningDelta
+        ? this._getFlowTotals(id, { minDate: cutoffDate, maxDateExclusive: normalizedStartDate, validFilterBranchId })
+        : Promise.resolve(null),
+      !isSavings && hasDateFilter && !isPreCutoffPeriod && normalizedEndDate
+        ? this._getFlowTotals(id, { minDate: effectivePeriodStart, maxDate: normalizedEndDate, validFilterBranchId })
+        : Promise.resolve(null)
+    ]);
+
+    const {
+      directIncome,
+      incomeDetails,
+      dpDeposits,
+      adminOngkirTotal,
+      adminOngkirCount,
+      totalIncome,
+      totalExpense,
+      totalExpenseCount,
+      totalTransferIn,
+      totalTransferInCount,
+      totalTransferOut,
+      totalTransferOutCount
+    } = baseFlow;
 
     // 6. Savings Allocations (if savings — supports shared accounts across branches in group)
     const allocationsSql = `
@@ -959,23 +1074,47 @@ class BankAccount {
       : [id, account.branch_id];
     const allocations = await query(allocationsSql, allocationsParams);
 
-    const totalAllocations = allocations.reduce((sum, a) => sum + Number(a.allocated_amount || 0), 0);
-    const totalIncome =
-      Number(directIncome.total) +
-      Number(incomeDetails.total) +
-      Number(dpDeposits.total || 0) +
-      adminOngkirTotal;
-    const totalExpense = Number(expenses.total) + Number(pettyCashExpenses.total);
-    const totalExpenseCount = Number(expenses.count || 0) + Number(pettyCashExpenses.count || 0);
-    const totalTransferIn = Number(transfersIn.total) + Number(pettyCashTopupsIn.total);
-    const totalTransferInCount = Number(transfersIn.count || 0) + Number(pettyCashTopupsIn.count || 0);
-    const totalTransferOut = Number(transfersOut.total) + Number(pettyCashTopupsOut.total);
-    const totalTransferOutCount = Number(transfersOut.count || 0) + Number(pettyCashTopupsOut.count || 0);
+    const roundMoney = (val) => Number((Number(val || 0)).toFixed(2));
+    const totalAllocations = roundMoney(allocations.reduce((sum, a) => sum + Number(a.allocated_amount || 0), 0));
     const effectiveInitialBalance =
       !validFilterBranchId || validFilterBranchId === Number(account.branch_id) ? initialBalance : 0;
     const calculatedBalance = isSavings
       ? totalAllocations
-      : effectiveInitialBalance + (totalIncome + totalTransferIn) - (totalExpense + totalTransferOut);
+      : roundMoney(effectiveInitialBalance + (totalIncome + totalTransferIn) - (totalExpense + totalTransferOut));
+
+    // Compute running balance for active date filter (respecting initial_balance & cutoffDate)
+    let periodOpeningBalance = null;
+    let periodOpeningDate = null;
+    let periodClosingBalance = null;
+    let periodDateInflow = null;
+    let periodDateOutflow = null;
+    let periodNetBalance = null;
+
+    if (!isSavings && hasDateFilter && !isPreCutoffPeriod) {
+      if (needOpeningDelta && openingFlow) {
+        periodOpeningBalance = roundMoney(effectiveInitialBalance + openingFlow.totalInflow - openingFlow.totalOutflow);
+        periodOpeningDate = normalizedStartDate;
+      } else {
+        periodOpeningBalance = roundMoney(effectiveInitialBalance);
+        periodOpeningDate = cutoffDate || null;
+      }
+
+      if (normalizedEndDate && boundedPeriodFlow) {
+        periodDateInflow = roundMoney(boundedPeriodFlow.totalInflow);
+        periodDateOutflow = roundMoney(boundedPeriodFlow.totalOutflow);
+        periodNetBalance = roundMoney(periodDateInflow - periodDateOutflow);
+        periodClosingBalance = roundMoney(periodOpeningBalance + periodNetBalance);
+      } else {
+        // No endDate: runs through latest data, so closing balance equals current synced balance
+        periodDateInflow = roundMoney(baseFlow.totalInflow - (openingFlow ? openingFlow.totalInflow : 0));
+        periodDateOutflow = roundMoney(baseFlow.totalOutflow - (openingFlow ? openingFlow.totalOutflow : 0));
+        periodNetBalance = roundMoney(periodDateInflow - periodDateOutflow);
+        periodClosingBalance = calculatedBalance;
+      }
+    }
+
+    startDate = normalizedStartDate;
+    endDate = normalizedEndDate;
 
     // 7. Fetch all 3 mutation streams safely (historical records preserved, flagged if before cut-off)
     let txQuery = `
@@ -1126,7 +1265,7 @@ class BankAccount {
       FROM cashier_report_orders cro
       JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
       LEFT JOIN branches br ON br.id = cdr.branch_id
-      WHERE cdr.admin_ongkir_bca_bank_account_id = ?
+      WHERE COALESCE(cdr.admin_ongkir_bca_bank_account_id, br.cashier_default_ongkir_bca_bank_account_id) = ?
         AND cdr.status <> 'draft'
         AND cro.order_section = 'admin_pesanan'
         AND cro.ongkir_bca_amount > 0
@@ -1162,7 +1301,7 @@ class BankAccount {
       FROM cashier_report_orders cro
       JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
       LEFT JOIN branches br ON br.id = cdr.branch_id
-      WHERE cdr.admin_ongkir_mandiri_bank_account_id = ?
+      WHERE COALESCE(cdr.admin_ongkir_mandiri_bank_account_id, br.cashier_default_ongkir_mandiri_bank_account_id) = ?
         AND cdr.status <> 'draft'
         AND cro.order_section = 'admin_pesanan'
         AND cro.ongkir_mandiri_amount > 0
@@ -1198,7 +1337,7 @@ class BankAccount {
       FROM cashier_report_orders cro
       JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
       LEFT JOIN branches br ON br.id = cdr.branch_id
-      WHERE cdr.admin_ongkir_bca_c1_bank_account_id = ?
+      WHERE COALESCE(cdr.admin_ongkir_bca_c1_bank_account_id, br.cashier_default_ongkir_bca_c1_bank_account_id) = ?
         AND cdr.status <> 'draft'
         AND cro.order_section = 'admin_pesanan'
         AND ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0
@@ -1415,11 +1554,12 @@ class BankAccount {
         ),
         query(
           `SELECT cdr.branch_id,
-             COALESCE(SUM(CASE WHEN cdr.admin_ongkir_bca_bank_account_id = ? THEN cro.ongkir_bca_amount ELSE 0 END), 0) as total_bca,
-             COALESCE(SUM(CASE WHEN cdr.admin_ongkir_bca_c1_bank_account_id = ? THEN ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} ELSE 0 END), 0) as total_bca_c1,
-             COALESCE(SUM(CASE WHEN cdr.admin_ongkir_mandiri_bank_account_id = ? THEN cro.ongkir_mandiri_amount ELSE 0 END), 0) as total_mandiri
+             COALESCE(SUM(CASE WHEN ${ADMIN_ONGKIR_BCA_BANK_SQL} = ? THEN cro.ongkir_bca_amount ELSE 0 END), 0) as total_bca,
+             COALESCE(SUM(CASE WHEN ${ADMIN_ONGKIR_BCA_C1_BANK_SQL} = ? THEN ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} ELSE 0 END), 0) as total_bca_c1,
+             COALESCE(SUM(CASE WHEN ${ADMIN_ONGKIR_MANDIRI_BANK_SQL} = ? THEN cro.ongkir_mandiri_amount ELSE 0 END), 0) as total_mandiri
            FROM cashier_report_orders cro
            JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+           LEFT JOIN branches br_ongkir ON br_ongkir.id = cdr.branch_id
            WHERE cro.order_section = 'admin_pesanan'
              AND cdr.status <> 'draft'
              AND (cro.ongkir_bca_amount > 0 OR cro.ongkir_mandiri_amount > 0 OR ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0)
@@ -1583,8 +1723,7 @@ class BankAccount {
     ];
 
     // Filter by search (before type tab so stats cards reflect search + date range consistently)
-    const trimmedSearch = (search || '').trim().toLowerCase();
-    if (trimmedSearch !== '') {
+    if (hasSearchFilter) {
       allMutations = allMutations.filter(m => {
         const cat = (m.category_name || '').toLowerCase();
         const desc = (m.description || '').toLowerCase();
@@ -1594,12 +1733,12 @@ class BankAccount {
     }
 
     // Compute stats cards breakdown:
+    // - Always exclude pre-cut-off rows unless the user explicitly filtered a date range entirely before cut-off.
     // - When date range or search is active, stats reflect the filtered mutations (before type-tab filter).
     // - When unfiltered, stats reflect all post-cut-off mutations (matching the synced balance ledger).
-    const hasFlowFilter = Boolean(startDate || endDate || trimmedSearch !== '');
-    const statsSourceMutations = hasFlowFilter
-      ? allMutations
-      : (cutoffDate ? allMutations.filter(m => !m.date || m.date >= cutoffDate) : allMutations);
+    const statsSourceMutations = (!isSavings && cutoffDate && !isPreCutoffPeriod)
+      ? allMutations.filter(m => !m.date || m.date >= cutoffDate)
+      : allMutations;
 
     let statsIncome = 0;
     let statsIncomeCount = 0;
@@ -1701,18 +1840,27 @@ class BankAccount {
         admin_ongkir_count: adminOngkirCount,
         total_admin_ongkir: adminOngkirTotal,
         income_count: statsIncomeCount,
-        total_income: hasFlowFilter ? statsIncome : totalIncome,
-        total_expense: hasFlowFilter ? statsExpense : totalExpense,
+        total_income: roundMoney(hasFlowFilter ? statsIncome : totalIncome),
+        total_expense: roundMoney(hasFlowFilter ? statsExpense : totalExpense),
         expense_count: hasFlowFilter ? statsExpenseCount : totalExpenseCount,
-        total_transfer_in: hasFlowFilter ? statsTransferIn : totalTransferIn,
+        total_transfer_in: roundMoney(hasFlowFilter ? statsTransferIn : totalTransferIn),
         transfer_in_count: hasFlowFilter ? statsTransferInCount : totalTransferInCount,
-        total_transfer_out: hasFlowFilter ? statsTransferOut : totalTransferOut,
+        total_transfer_out: roundMoney(hasFlowFilter ? statsTransferOut : totalTransferOut),
         transfer_out_count: hasFlowFilter ? statsTransferOutCount : totalTransferOutCount,
-        net_transfer: hasFlowFilter ? (statsTransferIn - statsTransferOut) : (totalTransferIn - totalTransferOut),
+        net_transfer: roundMoney(hasFlowFilter ? (statsTransferIn - statsTransferOut) : (totalTransferIn - totalTransferOut)),
         is_filtered: hasFlowFilter,
-        filtered_net_balance: (statsIncome + statsTransferIn) - (statsExpense + statsTransferOut),
-        balance_total_inflow: totalIncome + totalTransferIn,
-        balance_total_outflow: totalExpense + totalTransferOut,
+        is_date_filtered: hasDateFilter,
+        is_search_filtered: hasSearchFilter,
+        is_pre_cutoff_period: isPreCutoffPeriod,
+        filtered_net_balance: roundMoney((statsIncome + statsTransferIn) - (statsExpense + statsTransferOut)),
+        period_opening_balance: periodOpeningBalance,
+        period_opening_date: periodOpeningDate,
+        period_closing_balance: periodClosingBalance,
+        period_inflow: periodDateInflow,
+        period_outflow: periodDateOutflow,
+        period_net_balance: periodNetBalance,
+        balance_total_inflow: roundMoney(totalIncome + totalTransferIn),
+        balance_total_outflow: roundMoney(totalExpense + totalTransferOut),
         balance_mutation_count: Number(directIncome.count || 0) + Number(incomeDetails.count || 0) + Number(dpDeposits.count || 0) + adminOngkirCount + totalExpenseCount + totalTransferInCount + totalTransferOutCount,
         calculated_balance: calculatedBalance,
         current_balance: calculatedBalance,

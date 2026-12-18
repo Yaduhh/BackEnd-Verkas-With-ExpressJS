@@ -25,10 +25,12 @@ const filterAccessibleSharedBranches = async (requestedIds, homeBranchId, req) =
   });
 };
 
+const parseBoolQuery = (val) => val === true || val === 'true' || val === '1' || val === 1;
+
 const getAll = async (req, res, next) => {
   try {
     const branchId = req.branchId || req.headers['x-branch-id'] || null;
-    const { type } = req.query;
+    const { type, include_inactive, includeInactive } = req.query;
 
     if (!branchId) {
       return res.status(400).json({
@@ -37,7 +39,10 @@ const getAll = async (req, res, next) => {
       });
     }
 
-    const accounts = await BankAccount.findAll(parseInt(branchId), type || null);
+    const shouldIncludeInactive = parseBoolQuery(include_inactive) || parseBoolQuery(includeInactive);
+    const accounts = await BankAccount.findAll(parseInt(branchId), type || null, {
+      includeInactive: shouldIncludeInactive
+    });
     res.json({
       success: true,
       data: accounts
@@ -49,7 +54,7 @@ const getAll = async (req, res, next) => {
 
 const getByGroup = async (req, res, next) => {
   try {
-    const { group_name, branchIds, type } = req.query;
+    const { group_name, branchIds, type, include_inactive, includeInactive } = req.query;
     const userBranches = await Branch.findByUserAccess(req.userId || req.user?.id, req.user?.role);
     const accessibleMap = new Map(userBranches.map((b) => [Number(b.id), b]));
 
@@ -68,7 +73,10 @@ const getByGroup = async (req, res, next) => {
       targetBranchIds = userBranches.map((b) => Number(b.id));
     }
 
-    const accounts = await BankAccount.findByGroup(targetBranchIds, type || null);
+    const shouldIncludeInactive = parseBoolQuery(include_inactive) || parseBoolQuery(includeInactive);
+    const accounts = await BankAccount.findByGroup(targetBranchIds, type || null, {
+      includeInactive: shouldIncludeInactive
+    });
     res.json({
       success: true,
       data: accounts
@@ -167,7 +175,9 @@ const updateAccount = async (req, res, next) => {
       linkedPettyCashLockBank,
       linked_petty_cash_lock_bank,
       sharedBranchIds,
-      shared_branch_ids
+      shared_branch_ids,
+      isActive,
+      is_active
     } = req.body;
 
     const account = await BankAccount.findById(id);
@@ -185,6 +195,7 @@ const updateAccount = async (req, res, next) => {
     const resolvedInitialNote = initialBalanceNote !== undefined ? initialBalanceNote : initial_balance_note;
     const resolvedLinkedPettyCashId = linkedPettyCashId !== undefined ? linkedPettyCashId : linked_petty_cash_id;
     const resolvedLinkedPettyCashLockBank = linkedPettyCashLockBank !== undefined ? linkedPettyCashLockBank : linked_petty_cash_lock_bank;
+    const resolvedIsActive = isActive !== undefined ? isActive : is_active;
     const parsedSharedIds = parseSharedBranchIds(sharedBranchIds !== undefined ? sharedBranchIds : shared_branch_ids);
     const safeSharedBranchIds = await filterAccessibleSharedBranches(parsedSharedIds, account.branch_id, req);
 
@@ -198,12 +209,40 @@ const updateAccount = async (req, res, next) => {
       initialBalanceNote: resolvedInitialNote,
       linkedPettyCashId: resolvedLinkedPettyCashId,
       linkedPettyCashLockBank: resolvedLinkedPettyCashLockBank,
-      sharedBranchIds: safeSharedBranchIds
+      sharedBranchIds: safeSharedBranchIds,
+      isActive: resolvedIsActive
     });
 
     res.json({
       success: true,
       message: 'Bank account updated successfully',
+      data: updated
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const updateStatus = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const account = await BankAccount.findById(id);
+    if (!account) {
+      return res.status(404).json({
+        success: false,
+        message: 'Bank account not found'
+      });
+    }
+
+    const rawActive = req.body?.is_active !== undefined ? req.body.is_active : req.body?.isActive;
+    const nextActive = rawActive !== undefined ? rawActive : (Number(account.is_active) === 1 ? 0 : 1);
+    const updated = await BankAccount.setActiveStatus(id, nextActive);
+
+    res.json({
+      success: true,
+      message: Number(updated?.is_active) === 1
+        ? 'Rekening berhasil diaktifkan kembali'
+        : 'Rekening berhasil dinonaktifkan',
       data: updated
     });
   } catch (error) {
@@ -270,6 +309,7 @@ module.exports = {
   getByGroup,
   create,
   updateAccount,
+  updateStatus,
   deleteAccount,
   getStatement
 };

@@ -1132,7 +1132,19 @@ const cashierReportController = {
         return res.status(403).json({ success: false, message: 'Anda tidak memiliki akses ke cabang ini.' });
       }
 
-      const { order_template, show_sold_items, show_pesan_bosgil, show_offline_sales, show_hpp, show_entertain_goods, show_tc_apc, show_pb1 } = req.body || {};
+      const {
+        order_template,
+        show_sold_items,
+        show_pesan_bosgil,
+        show_offline_sales,
+        show_hpp,
+        show_entertain_goods,
+        show_tc_apc,
+        show_pb1,
+        default_admin_ongkir_bca_bank_account_id,
+        default_admin_ongkir_bca_c1_bank_account_id,
+        default_admin_ongkir_mandiri_bank_account_id
+      } = req.body || {};
       const updated = await CashierReport.updateBranchConfig(branchId, {
         order_template,
         show_sold_items,
@@ -1141,7 +1153,10 @@ const cashierReportController = {
         show_hpp,
         show_entertain_goods,
         show_tc_apc,
-        show_pb1
+        show_pb1,
+        default_admin_ongkir_bca_bank_account_id,
+        default_admin_ongkir_bca_c1_bank_account_id,
+        default_admin_ongkir_mandiri_bank_account_id
       });
 
       return res.json({

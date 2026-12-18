@@ -5,6 +5,7 @@ const {
   getByGroup,
   create,
   updateAccount,
+  updateStatus,
   deleteAccount,
   getStatement
 } = require('../controllers/bankAccountController');
@@ -28,7 +29,11 @@ router.post('/', create);
 // Update bank account
 router.put('/:id', updateAccount);
 
-// Delete bank account
+// Toggle bank account active/inactive status (distinct from soft delete)
+router.put('/:id/status', updateStatus);
+router.patch('/:id/status', updateStatus);
+
+// Soft delete bank account
 router.delete('/:id', deleteAccount);
 
 module.exports = router;
