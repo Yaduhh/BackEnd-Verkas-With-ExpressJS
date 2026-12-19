@@ -9,6 +9,22 @@ const { buildCashierReportImageBuffer } = require('../services/cashierReportExpo
 const cashierRealtime = require('../services/cashierRealtimeService');
 
 const REVIEWER_ROLES = new Set(['admin', 'owner', 'co-owner', 'master']);
+const TOP_ROLES = new Set(['owner', 'co-owner', 'master']);
+const AR_ADMIN_DIVISIONS = new Set(['ar', 'ar_ap']);
+
+/**
+ * Only Master, Owner, Co-Owner, or Admin with division AR / AR & AP
+ * may perform cashier report verification checklists and manage refund items.
+ */
+function hasArCashierAccess(user) {
+  if (!user) return false;
+  if (TOP_ROLES.has(user.role)) return true;
+  if (user.role === 'admin') {
+    const division = String(user.admin_division || 'general').trim().toLowerCase();
+    return AR_ADMIN_DIVISIONS.has(division);
+  }
+  return false;
+}
 
 function resolveBranchId(req) {
   const raw = req.query.branch_id || req.body?.branch_id || req.branchId || req.headers['x-branch-id'];
@@ -99,6 +115,63 @@ async function authorizePiutangItemAction(req, res, { mode = 'edit' } = {}) {
   }
 
   return { itemId, item, branchId, dateOnly };
+}
+
+async function authorizeRefundItemAction(req, res, { mode = 'edit' } = {}) {
+  if (!hasArCashierAccess(req.user)) {
+    res.status(403).json({
+      success: false,
+      message: 'Hanya Admin divisi AR / AR & AP, Co-Owner, Owner, atau Master yang dapat mengelola Laporan Refund.'
+    });
+    return null;
+  }
+
+  if (req.user.role === 'admin') {
+    if (mode === 'delete' && req.user.can_delete === false) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses Ditolak: Akun Admin Anda tidak memiliki izin menghapus data refund.'
+      });
+      return null;
+    }
+    if (mode !== 'delete' && req.user.can_edit === false) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses Ditolak: Akun Admin Anda tidak memiliki izin mengubah/memverifikasi data refund.'
+      });
+      return null;
+    }
+  }
+
+  const refundId = parseInt(req.params.refundId, 10);
+  if (!Number.isFinite(refundId) || refundId <= 0) {
+    res.status(400).json({ success: false, message: 'ID refund tidak valid.' });
+    return null;
+  }
+
+  const refundRow = await CashierReport.getRefundById(refundId);
+  if (!refundRow) {
+    res.status(404).json({ success: false, message: 'Data refund tidak ditemukan.' });
+    return null;
+  }
+
+  const branchId = Number(refundRow.branch_id);
+  const hasAccess = await Branch.userHasAccess(req.userId, branchId, req.user.role);
+  if (!hasAccess) {
+    res.status(403).json({ success: false, message: 'Anda tidak memiliki akses ke cabang ini.' });
+    return null;
+  }
+
+  const dateOnly = refundRow.report_date ? String(refundRow.report_date).slice(0, 10) : '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateOnly)) {
+    const [yStr, mStr] = dateOnly.split('-');
+    if (await LockedPeriod.isLocked(branchId, parseInt(mStr, 10), parseInt(yStr, 10))) {
+      res.status(403).json({ success: false, message: 'Pembukuan untuk periode tanggal ini sudah dikunci.' });
+      return null;
+    }
+  }
+
+  return { refundId, refundRow, branchId, dateOnly };
 }
 
 const cashierReportController = {
@@ -884,10 +957,10 @@ const cashierReportController = {
   // PUT /api/cashier-reports/orders/:orderId/verify
   toggleOrderVerification: async (req, res, next) => {
     try {
-      if (!REVIEWER_ROLES.has(req.user.role)) {
+      if (!hasArCashierAccess(req.user)) {
         return res.status(403).json({
           success: false,
-          message: 'Hanya Admin, Co-Owner, Owner, atau Master yang dapat memverifikasi data order.'
+          message: 'Hanya Admin divisi AR / AR & AP, Co-Owner, Owner, atau Master yang dapat memverifikasi data order.'
         });
       }
 
@@ -939,6 +1012,200 @@ const cashierReportController = {
       return res.json({
         success: true,
         message: nextVerified ? 'Order ditandai sudah dicek/benar.' : 'Verifikasi order dibatalkan.',
+        data: updated
+      });
+    } catch (error) {
+      if (error.statusCode) {
+        return res.status(error.statusCode).json({ success: false, message: error.message });
+      }
+      next(error);
+    }
+  },
+
+  // POST /api/cashier-reports/:reportId/refunds
+  createRefundItem: async (req, res, next) => {
+    try {
+      const branchId = resolveBranchId(req);
+      if (!branchId) {
+        return res.status(400).json({ success: false, message: 'Branch ID wajib dipilih.' });
+      }
+
+      if (!hasArCashierAccess(req.user)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Hanya Admin divisi AR / AR & AP, Co-Owner, Owner, atau Master yang dapat menginput Laporan Refund.'
+        });
+      }
+
+      if (req.user.role === 'admin' && req.user.can_create === false && req.user.can_edit === false) {
+        return res.status(403).json({
+          success: false,
+          message: 'Akses Ditolak: Akun Admin Anda tidak memiliki izin input Laporan Refund.'
+        });
+      }
+
+      const hasAccess = await Branch.userHasAccess(req.userId, branchId, req.user.role);
+      if (!hasAccess) {
+        return res.status(403).json({ success: false, message: 'Anda tidak memiliki akses ke cabang ini.' });
+      }
+
+      const reportId = parseInt(req.params.reportId, 10);
+      if (!Number.isFinite(reportId) || reportId < 0) {
+        return res.status(400).json({ success: false, message: 'ID laporan tidak valid.' });
+      }
+
+      let dateOnly = '';
+      if (reportId > 0) {
+        const existing = await CashierReport.getReportSnapshotById(reportId);
+        if (!existing || Number(existing.report.branch_id) !== Number(branchId)) {
+          return res.status(404).json({ success: false, message: 'Laporan kasir tidak ditemukan.' });
+        }
+        dateOnly = String(existing.report.report_date).slice(0, 10);
+      } else {
+        const rawDate = String(req.body?.report_date || '').slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+          return res.status(400).json({ success: false, message: 'Tanggal laporan (report_date) wajib disertakan.' });
+        }
+        dateOnly = rawDate;
+      }
+
+      if (/^\d{4}-\d{2}-\d{2}$/.test(dateOnly)) {
+        const [yStr, mStr] = dateOnly.split('-');
+        if (await LockedPeriod.isLocked(branchId, parseInt(mStr, 10), parseInt(yStr, 10))) {
+          return res.status(403).json({ success: false, message: 'Pembukuan untuk periode tanggal ini sudah dikunci.' });
+        }
+      }
+
+      const created = await CashierReport.createRefundItem({
+        reportId,
+        reportDate: dateOnly,
+        branchId,
+        payload: req.body,
+        user: req.user
+      });
+
+      const fullData = await CashierReport.getDailyReport(branchId, created.report_date || dateOnly, {
+        includeBosgil: true
+      });
+      return res.status(201).json({
+        success: true,
+        message:
+          created.count > 1
+            ? `${created.count} data refund berhasil disimpan.`
+            : 'Data refund berhasil disimpan.',
+        data: fullData
+      });
+    } catch (error) {
+      if (error.statusCode) {
+        return res.status(error.statusCode).json({ success: false, message: error.message });
+      }
+      next(error);
+    }
+  },
+
+  // PUT /api/cashier-reports/refunds/:refundId
+  updateRefundItem: async (req, res, next) => {
+    try {
+      const ctx = await authorizeRefundItemAction(req, res, { mode: 'edit' });
+      if (!ctx) return;
+
+      await CashierReport.updateRefundItem({
+        refundId: ctx.refundId,
+        branchId: ctx.branchId,
+        payload: req.body,
+        user: req.user
+      });
+
+      const fullData = await CashierReport.getDailyReport(ctx.branchId, ctx.dateOnly, { includeBosgil: true });
+      return res.json({
+        success: true,
+        message: 'Data refund berhasil diperbarui.',
+        data: fullData
+      });
+    } catch (error) {
+      if (error.statusCode) {
+        return res.status(error.statusCode).json({ success: false, message: error.message });
+      }
+      next(error);
+    }
+  },
+
+  // DELETE /api/cashier-reports/refunds/:refundId
+  deleteRefundItem: async (req, res, next) => {
+    try {
+      const ctx = await authorizeRefundItemAction(req, res, { mode: 'delete' });
+      if (!ctx) return;
+
+      await CashierReport.deleteRefundItem({
+        refundId: ctx.refundId,
+        branchId: ctx.branchId,
+        user: req.user
+      });
+
+      const fullData = await CashierReport.getDailyReport(ctx.branchId, ctx.dateOnly, { includeBosgil: true });
+      return res.json({
+        success: true,
+        message: 'Data refund berhasil dihapus.',
+        data: fullData
+      });
+    } catch (error) {
+      if (error.statusCode) {
+        return res.status(error.statusCode).json({ success: false, message: error.message });
+      }
+      next(error);
+    }
+  },
+
+  // PUT /api/cashier-reports/refunds/:refundId/verify
+  toggleRefundVerification: async (req, res, next) => {
+    try {
+      const ctx = await authorizeRefundItemAction(req, res, { mode: 'edit' });
+      if (!ctx) return;
+
+      const nextVerified =
+        typeof req.body?.is_verified === 'boolean'
+          ? req.body.is_verified
+          : !Boolean(ctx.refundRow.is_verified);
+
+      const updated = await CashierReport.toggleRefundVerification({
+        refundId: ctx.refundId,
+        isVerified: nextVerified,
+        user: req.user
+      });
+
+      return res.json({
+        success: true,
+        message: nextVerified ? 'Refund ditandai sudah dicek/benar.' : 'Verifikasi refund dibatalkan.',
+        data: updated
+      });
+    } catch (error) {
+      if (error.statusCode) {
+        return res.status(error.statusCode).json({ success: false, message: error.message });
+      }
+      next(error);
+    }
+  },
+
+  // PUT /api/cashier-reports/refunds/:refundId/status
+  updateRefundStatus: async (req, res, next) => {
+    try {
+      const ctx = await authorizeRefundItemAction(req, res, { mode: 'edit' });
+      if (!ctx) return;
+
+      const nextStatus = String(req.body?.refund_status || '').trim().toLowerCase();
+      if (!['belum_refund', 'proses', 'sudah_refund'].includes(nextStatus)) {
+        return res.status(400).json({ success: false, message: 'Status refund tidak valid.' });
+      }
+
+      const updated = await CashierReport.updateRefundStatus({
+        refundId: ctx.refundId,
+        refundStatus: nextStatus,
+        user: req.user
+      });
+
+      return res.json({
+        success: true,
+        message: 'Status refund berhasil diperbarui.',
         data: updated
       });
     } catch (error) {

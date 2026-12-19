@@ -338,7 +338,8 @@ function computeReportDiff(prevSnapshot, nextSnapshot) {
     ['manual_goods_receipts', 'Kedatangan Manual'],
     ['dp_orders', 'Laporan DP / Deposit'],
     ['admin_orders', 'Laporan Admin Pesanan'],
-    ['offline_orders', 'Laporan Penjualan Offline']
+    ['offline_orders', 'Laporan Penjualan Offline'],
+    ['refund_items', 'Laporan Refund']
   ];
   for (const [key, label] of sectionPairs) {
     const oldArr = prevSnapshot[key] || [];
@@ -1314,6 +1315,21 @@ class CashierReport {
       [reportId]
     );
 
+    const refundRows = await exec(
+      `SELECT crr.*,
+              DATE_FORMAT(crr.refund_date, '%Y-%m-%d') as refund_date_str,
+              pm.name as payment_method_name,
+              ba.name as bank_account_name,
+              COALESCE(uv.name, uv.email) as verified_by_name
+       FROM cashier_report_refunds crr
+       LEFT JOIN payment_methods pm ON crr.payment_method_id = pm.id
+       LEFT JOIN bank_accounts ba ON crr.bank_account_id = ba.id
+       LEFT JOIN users uv ON crr.verified_by = uv.id
+       WHERE crr.report_id = ?
+       ORDER BY crr.sort_order ASC, crr.id ASC`,
+      [reportId]
+    );
+
     const logs = await exec(
       `SELECT * FROM cashier_report_logs WHERE report_id = ? ORDER BY created_at DESC, id DESC LIMIT 100`,
       [reportId]
@@ -1394,6 +1410,28 @@ class CashierReport {
       offline_orders: orders
         .filter((o) => o.order_section === 'offline_sales')
         .map(formatOrderRow),
+      refund_items: (refundRows || []).map((rf) => ({
+        id: Number(rf.id),
+        report_id: Number(rf.report_id),
+        customer_name: rf.customer_name || '',
+        account_holder_name: rf.account_holder_name || '',
+        refund_date: rf.refund_date_str || sanitizeDateOnly(rf.refund_date) || '',
+        refund_amount: toNum(rf.refund_amount),
+        payment_method_id: rf.payment_method_id ? Number(rf.payment_method_id) : null,
+        payment_method_name: rf.payment_method_name || null,
+        payment_channel: rf.payment_method_name || rf.payment_channel || '',
+        bank_account_id: rf.bank_account_id ? Number(rf.bank_account_id) : null,
+        bank_account_name: rf.bank_account_name || null,
+        refund_status: ['belum_refund', 'proses', 'sudah_refund'].includes(rf.refund_status)
+          ? rf.refund_status
+          : 'sudah_refund',
+        notes: rf.notes || '',
+        is_verified: Boolean(rf.is_verified),
+        verified_by: rf.verified_by ? Number(rf.verified_by) : null,
+        verified_by_name: rf.verified_by_name || null,
+        verified_at: rf.verified_at || null,
+        sort_order: Number(rf.sort_order || 0)
+      })),
       piutang_items: piutangRows.map((p) => {
         const amt = toNum(p.amount);
         const isLegacyStandaloneTx =
@@ -1769,6 +1807,7 @@ class CashierReport {
       dp_orders: snapshot ? snapshot.dp_orders : [],
       admin_orders: snapshot ? snapshot.admin_orders : [],
       offline_orders: snapshot ? (snapshot.offline_orders || []) : [],
+      refund_items: snapshot ? (snapshot.refund_items || []) : [],
       piutang_items: snapshot ? (snapshot.piutang_items || []) : [],
       notes: snapshot ? snapshot.notes : [],
       logs: snapshot ? snapshot.logs : [],
@@ -2780,7 +2819,8 @@ class CashierReport {
         manual_goods_receipts: manualReceipts ?? prevSnapshot?.manual_goods_receipts ?? [],
         dp_orders: dpOrders,
         admin_orders: adminOrders,
-        offline_orders: offlineOrders
+        offline_orders: offlineOrders,
+        refund_items: prevSnapshot?.refund_items || []
       };
 
       const changes = isUpdate ? computeReportDiff(prevSnapshot, nextSnapshot) : [
@@ -3886,6 +3926,463 @@ class CashierReport {
       id: Number(row.id),
       report_id: Number(row.report_id),
       order_section: row.order_section,
+      is_verified: Boolean(row.is_verified),
+      verified_by: row.verified_by ? Number(row.verified_by) : null,
+      verified_by_name: row.verified_by_name || null,
+      verified_at: row.verified_at || null
+    };
+  }
+
+  /**
+   * Lookup refund row + owning branch_id for permission checks.
+   */
+  static async _loadBranchPaymentOptions(conn, branchId) {
+    const [branchBankRows] = await conn.execute(
+      `SELECT ba.id, ba.name
+       FROM bank_accounts ba
+       WHERE ba.is_active = 1
+         AND (
+           ba.branch_id = ?
+           OR (
+             ba.type != 'savings'
+             AND EXISTS (
+               SELECT 1 FROM bank_account_branches bab
+               WHERE bab.bank_account_id = ba.id AND bab.branch_id = ?
+             )
+           )
+         )`,
+      [branchId, branchId]
+    );
+    const [branchOrderPmRows] = await conn.execute(
+      `SELECT pm.id, pm.name, pm.parent_id, pm.is_dp_settlement, pm.default_bank_account_id, ba.name as default_bank_account_name
+       FROM payment_methods pm
+       LEFT JOIN bank_accounts ba ON pm.default_bank_account_id = ba.id
+       WHERE (pm.branch_id = ? OR pm.branch_id IS NULL) AND pm.is_active = 1
+       ORDER BY pm.sort_order ASC, pm.name ASC, pm.id ASC`,
+      [branchId]
+    );
+    return { branchBankRows, branchOrderPmRows };
+  }
+
+  static _normalizeAdminRefundEntry(entry, { branchOrderPmRows, branchBankRows, fallbackDate, rowLabel = '' }) {
+    const validStatuses = new Set(['belum_refund', 'proses', 'sudah_refund']);
+    const validBranchBankIds = new Set((branchBankRows || []).map((b) => Number(b.id)));
+
+    const customerName = String(entry?.customer_name || '').trim();
+    const accountHolderName = String(entry?.account_holder_name || '').trim() || null;
+    if (!customerName && !accountHolderName) {
+      const err = new Error(`${rowLabel}Nama Konsumen atau Nama Rekening wajib diisi.`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const refundAmount = round2(entry?.refund_amount);
+    if (refundAmount <= 0) {
+      const err = new Error(`${rowLabel}Nominal refund wajib lebih dari 0.`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const refundDate = sanitizeDateOnly(entry?.refund_date) || sanitizeDateOnly(fallbackDate) || null;
+    const pmResolved = resolveOrderPaymentMethod({
+      rawPaymentMethodId: entry?.payment_method_id,
+      rawBankAccountId: entry?.bank_account_id,
+      rawChannelText: entry?.payment_channel,
+      paymentMethods: branchOrderPmRows,
+      bankAccounts: branchBankRows,
+      context: 'general',
+      allowKeywordFallback: false
+    });
+    const parsedExplicitBankId = entry?.bank_account_id ? parseInt(entry.bank_account_id, 10) : null;
+    const resolvedBankId =
+      pmResolved.bank_account_id ||
+      (parsedExplicitBankId && validBranchBankIds.has(parsedExplicitBankId) ? parsedExplicitBankId : null);
+
+    const rawStatus = String(entry?.refund_status || 'sudah_refund').trim().toLowerCase();
+    const refundStatus = validStatuses.has(rawStatus) ? rawStatus : 'sudah_refund';
+    const notes = String(entry?.notes || '').trim() || null;
+
+    return {
+      customer_name: customerName || accountHolderName || '',
+      account_holder_name: accountHolderName,
+      refund_date: refundDate,
+      refund_amount: refundAmount,
+      payment_method_id: pmResolved.payment_method_id,
+      payment_channel: pmResolved.channel_name || null,
+      bank_account_id: resolvedBankId,
+      refund_status: refundStatus,
+      notes
+    };
+  }
+
+  /**
+   * Create one or more manual refund items by Admin/Owner/Master.
+   * Automatically creates/finds the daily report row when reportId === 0.
+   */
+  static async createRefundItem({ reportId, reportDate, branchId, payload, user }) {
+    const rawEntries = Array.isArray(payload?.items) ? payload.items : [payload];
+    if (rawEntries.length === 0) {
+      const err = new Error('Minimal 1 data refund wajib diisi.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    return await dbTransaction(async (conn) => {
+      const reportRow = await this._ensureReportRowForDate(conn, {
+        reportId,
+        branchId,
+        reportDate,
+        user
+      });
+      if (!reportRow) {
+        const err = new Error('Laporan kasir tidak ditemukan atau tanggal laporan tidak valid.');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const resolvedReportId = Number(reportRow.id);
+      const dateStr = sanitizeDateOnly(reportRow.report_date);
+      const { branchBankRows, branchOrderPmRows } = await this._loadBranchPaymentOptions(conn, branchId);
+
+      const normalizedEntries = rawEntries.map((entry, idx) =>
+        this._normalizeAdminRefundEntry(entry, {
+          branchOrderPmRows,
+          branchBankRows,
+          fallbackDate: dateStr,
+          rowLabel: rawEntries.length > 1 ? `Baris #${idx + 1}: ` : ''
+        })
+      );
+
+      const [maxRows] = await conn.execute(
+        `SELECT COALESCE(MAX(sort_order), -1) as max_sort FROM cashier_report_refunds WHERE report_id = ?`,
+        [resolvedReportId]
+      );
+      let nextSortOrder = Number(maxRows[0]?.max_sort ?? -1) + 1;
+
+      const insertedIds = [];
+      for (const item of normalizedEntries) {
+        const [ins] = await conn.execute(
+          `INSERT INTO cashier_report_refunds
+           (report_id, customer_name, account_holder_name, refund_date, refund_amount, payment_method_id, payment_channel, bank_account_id, refund_status, notes, is_verified, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+          [
+            resolvedReportId,
+            item.customer_name,
+            item.account_holder_name,
+            item.refund_date,
+            item.refund_amount,
+            item.payment_method_id,
+            item.payment_channel,
+            item.bank_account_id,
+            item.refund_status,
+            item.notes,
+            nextSortOrder++
+          ]
+        );
+        insertedIds.push(ins.insertId);
+      }
+
+      const totalAmount = round2(normalizedEntries.reduce((s, r) => s + r.refund_amount, 0));
+      const summary =
+        normalizedEntries.length === 1
+          ? `Menambahkan Refund "${normalizedEntries[0].customer_name}" sebesar ${formatCurrencySimple(normalizedEntries[0].refund_amount)}${normalizedEntries[0].payment_channel ? ` (${normalizedEntries[0].payment_channel})` : ''}`
+          : `Menambahkan ${normalizedEntries.length} data Refund dengan total ${formatCurrencySimple(totalAmount)}`;
+
+      await conn.execute(
+        `INSERT INTO cashier_report_logs (report_id, branch_id, report_date, user_id, user_name, user_role, action, summary, changes)
+         VALUES (?, ?, ?, ?, ?, ?, 'create_refund', ?, ?)`,
+        [
+          resolvedReportId,
+          branchId,
+          dateStr,
+          user?.id || null,
+          user?.name || user?.email || 'Admin',
+          user?.role || 'admin',
+          truncateLogSummary(summary),
+          JSON.stringify(
+            normalizedEntries.map((item) => ({
+              field: 'refund_items',
+              label: `Tambah Refund (${item.customer_name})`,
+              oldValue: null,
+              newValue: `${formatCurrencySimple(item.refund_amount)}${item.payment_channel ? ` — ${item.payment_channel}` : ''}`
+            }))
+          )
+        ]
+      );
+
+      return {
+        report_id: resolvedReportId,
+        report_date: dateStr,
+        count: insertedIds.length,
+        ids: insertedIds
+      };
+    });
+  }
+
+  /**
+   * Update a manual refund item by Admin/Owner/Master.
+   */
+  static async updateRefundItem({ refundId, branchId, payload, user }) {
+    return await dbTransaction(async (conn) => {
+      const [rows] = await conn.execute(
+        `SELECT crr.*, cdr.branch_id, DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date
+         FROM cashier_report_refunds crr
+         INNER JOIN cashier_daily_reports cdr ON crr.report_id = cdr.id
+         WHERE crr.id = ? AND cdr.branch_id = ?
+         LIMIT 1`,
+        [refundId, branchId]
+      );
+      const existing = rows[0];
+      if (!existing) {
+        const err = new Error('Data refund tidak ditemukan.');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const dateStr = sanitizeDateOnly(existing.report_date);
+      const { branchBankRows, branchOrderPmRows } = await this._loadBranchPaymentOptions(conn, branchId);
+      const next = this._normalizeAdminRefundEntry(payload, {
+        branchOrderPmRows,
+        branchBankRows,
+        fallbackDate: dateStr
+      });
+
+      await conn.execute(
+        `UPDATE cashier_report_refunds
+         SET customer_name = ?,
+             account_holder_name = ?,
+             refund_date = ?,
+             refund_amount = ?,
+             payment_method_id = ?,
+             payment_channel = ?,
+             bank_account_id = ?,
+             refund_status = ?,
+             notes = ?
+         WHERE id = ?`,
+        [
+          next.customer_name,
+          next.account_holder_name,
+          next.refund_date,
+          next.refund_amount,
+          next.payment_method_id,
+          next.payment_channel,
+          next.bank_account_id,
+          next.refund_status,
+          next.notes,
+          refundId
+        ]
+      );
+
+      const summary = `Memperbarui Refund "${next.customer_name}" sebesar ${formatCurrencySimple(next.refund_amount)}${next.payment_channel ? ` (${next.payment_channel})` : ''}`;
+      await conn.execute(
+        `INSERT INTO cashier_report_logs (report_id, branch_id, report_date, user_id, user_name, user_role, action, summary, changes)
+         VALUES (?, ?, ?, ?, ?, ?, 'update_refund', ?, ?)`,
+        [
+          existing.report_id,
+          branchId,
+          dateStr,
+          user?.id || null,
+          user?.name || user?.email || 'Admin',
+          user?.role || 'admin',
+          truncateLogSummary(summary),
+          JSON.stringify([
+            {
+              field: 'refund_items',
+              label: `Edit Refund (${next.customer_name})`,
+              oldValue: `${existing.customer_name || '-'} (${formatCurrencySimple(existing.refund_amount)})`,
+              newValue: `${next.customer_name} (${formatCurrencySimple(next.refund_amount)})`
+            }
+          ])
+        ]
+      );
+
+      return {
+        id: Number(refundId),
+        report_id: Number(existing.report_id),
+        report_date: dateStr
+      };
+    });
+  }
+
+  /**
+   * Delete a manual refund item by Admin/Owner/Master.
+   */
+  static async deleteRefundItem({ refundId, branchId, user }) {
+    return await dbTransaction(async (conn) => {
+      const [rows] = await conn.execute(
+        `SELECT crr.*, cdr.branch_id, DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date
+         FROM cashier_report_refunds crr
+         INNER JOIN cashier_daily_reports cdr ON crr.report_id = cdr.id
+         WHERE crr.id = ? AND cdr.branch_id = ?
+         LIMIT 1`,
+        [refundId, branchId]
+      );
+      const existing = rows[0];
+      if (!existing) {
+        const err = new Error('Data refund tidak ditemukan.');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      await conn.execute(`DELETE FROM cashier_report_refunds WHERE id = ?`, [refundId]);
+
+      const dateStr = sanitizeDateOnly(existing.report_date);
+      const summary = `Menghapus Refund "${existing.customer_name || '-'}" sebesar ${formatCurrencySimple(existing.refund_amount)}`;
+      await conn.execute(
+        `INSERT INTO cashier_report_logs (report_id, branch_id, report_date, user_id, user_name, user_role, action, summary, changes)
+         VALUES (?, ?, ?, ?, ?, ?, 'delete_refund', ?, ?)`,
+        [
+          existing.report_id,
+          branchId,
+          dateStr,
+          user?.id || null,
+          user?.name || user?.email || 'Admin',
+          user?.role || 'admin',
+          truncateLogSummary(summary),
+          JSON.stringify([
+            {
+              field: 'refund_items',
+              label: 'Hapus Refund',
+              oldValue: summary,
+              newValue: null
+            }
+          ])
+        ]
+      );
+
+      return {
+        id: Number(refundId),
+        report_id: Number(existing.report_id),
+        report_date: dateStr
+      };
+    });
+  }
+
+  /**
+   * Get single refund row with parent report branch/date for authorization.
+   */
+  static async getRefundById(refundId) {
+    const rows = await query(
+      `SELECT crr.id, crr.report_id, crr.customer_name, crr.refund_amount, crr.refund_status,
+              crr.is_verified, crr.verified_by, crr.verified_at,
+              cdr.branch_id, DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date
+       FROM cashier_report_refunds crr
+       INNER JOIN cashier_daily_reports cdr ON crr.report_id = cdr.id
+       WHERE crr.id = ?
+       LIMIT 1`,
+      [refundId]
+    );
+    return rows[0] || null;
+  }
+
+  /**
+   * Toggle AR/Admin verification checklist status on a cashier_report_refunds row.
+   */
+  static async toggleRefundVerification({ refundId, isVerified, user }) {
+    const nextVerified = isVerified ? 1 : 0;
+    const verifiedBy = nextVerified ? (user?.id || null) : null;
+    const verifiedAt = nextVerified ? new Date() : null;
+
+    await query(
+      `UPDATE cashier_report_refunds
+       SET is_verified = ?, verified_by = ?, verified_at = ?
+       WHERE id = ?`,
+      [nextVerified, verifiedBy, verifiedAt, refundId]
+    );
+
+    const updatedRows = await query(
+      `SELECT crr.id, crr.report_id, crr.refund_status, crr.is_verified, crr.verified_by, crr.verified_at,
+              COALESCE(uv.name, uv.email) as verified_by_name
+       FROM cashier_report_refunds crr
+       LEFT JOIN users uv ON crr.verified_by = uv.id
+       WHERE crr.id = ?
+       LIMIT 1`,
+      [refundId]
+    );
+
+    const row = updatedRows[0];
+    if (!row) return null;
+    return {
+      id: Number(row.id),
+      report_id: Number(row.report_id),
+      refund_status: row.refund_status,
+      is_verified: Boolean(row.is_verified),
+      verified_by: row.verified_by ? Number(row.verified_by) : null,
+      verified_by_name: row.verified_by_name || null,
+      verified_at: row.verified_at || null
+    };
+  }
+
+  /**
+   * Update refund_status on a cashier_report_refunds row (from Admin Recap / Tab Baru).
+   */
+  static async updateRefundStatus({ refundId, refundStatus, user }) {
+    const validStatuses = new Set(['belum_refund', 'proses', 'sudah_refund']);
+    if (!validStatuses.has(refundStatus)) {
+      const err = new Error('Status refund tidak valid.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const existing = await this.getRefundById(refundId);
+    if (!existing) return null;
+
+    await query(
+      `UPDATE cashier_report_refunds
+       SET refund_status = ?
+       WHERE id = ?`,
+      [refundStatus, refundId]
+    );
+
+    if (existing.refund_status !== refundStatus) {
+      const statusLabelMap = {
+        belum_refund: 'Belum Refund',
+        proses: 'Proses',
+        sudah_refund: 'Sudah Refund'
+      };
+      const oldLbl = statusLabelMap[existing.refund_status] || existing.refund_status;
+      const newLbl = statusLabelMap[refundStatus] || refundStatus;
+      const summary = `Mengubah status refund "${existing.customer_name || '-'}" dari ${oldLbl} menjadi ${newLbl}`;
+      await query(
+        `INSERT INTO cashier_report_logs (report_id, branch_id, report_date, user_id, user_name, user_role, action, summary, changes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          existing.report_id,
+          existing.branch_id,
+          existing.report_date,
+          user?.id || null,
+          user?.name || user?.email || 'Sistem',
+          user?.role || '',
+          'update_refund_status',
+          summary.slice(0, 500),
+          JSON.stringify([
+            {
+              field: 'refund_status',
+              label: `Status Refund (${existing.customer_name || '-'})`,
+              oldValue: oldLbl,
+              newValue: newLbl
+            }
+          ])
+        ]
+      );
+    }
+
+    const updatedRows = await query(
+      `SELECT crr.id, crr.report_id, crr.refund_status, crr.is_verified, crr.verified_by, crr.verified_at,
+              COALESCE(uv.name, uv.email) as verified_by_name
+       FROM cashier_report_refunds crr
+       LEFT JOIN users uv ON crr.verified_by = uv.id
+       WHERE crr.id = ?
+       LIMIT 1`,
+      [refundId]
+    );
+
+    const row = updatedRows[0];
+    if (!row) return null;
+    return {
+      id: Number(row.id),
+      report_id: Number(row.report_id),
+      refund_status: row.refund_status,
       is_verified: Boolean(row.is_verified),
       verified_by: row.verified_by ? Number(row.verified_by) : null,
       verified_by_name: row.verified_by_name || null,

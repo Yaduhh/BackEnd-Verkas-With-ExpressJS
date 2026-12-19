@@ -1,6 +1,11 @@
 const { query } = require('../config/database');
 const Branch = require('../models/Branch');
-const { ensurePettyCashLockColumn, normalizeLockBankFlag } = require('../utils/pettyCashHelper');
+const {
+  ensurePettyCashLockColumn,
+  ensurePettyCashAffectSourceColumn,
+  normalizeLockBankFlag,
+  normalizeAffectSourceFlag
+} = require('../utils/pettyCashHelper');
 
 /**
  * Helper to resolve and authorize branchId from request.
@@ -120,16 +125,24 @@ async function resolveExpenseBankAccount(rawBankAccountId, branchId, pocket) {
 
 /**
  * Resolves the source bank account for a manual petty cash income.
- * The selected account must be active, accessible to the branch, non-savings,
+ * When `requireBankAccount` is true (affect_source_balance = 1), a bank account is required.
+ * When selected, the account must be active, accessible to the branch, non-savings,
  * and cannot be the same account linked to the pocket itself.
  */
-async function resolveIncomeBankAccount(rawBankAccountId, branchId, pocket) {
+async function resolveIncomeBankAccount(rawBankAccountId, branchId, pocket, { requireBankAccount = true } = {}) {
   const bankCheck = await resolveValidBankAccount(rawBankAccountId, branchId);
   if (bankCheck.error) {
     return { error: bankCheck.error };
   }
   if (!bankCheck.provided || bankCheck.bankAccountId === null) {
-    return { error: 'Rekening sumber wajib dipilih' };
+    if (requireBankAccount) {
+      return { error: 'Rekening sumber wajib dipilih' };
+    }
+    return {
+      provided: bankCheck.provided,
+      bankAccountId: null,
+      bankAccountName: null
+    };
   }
   if (pocket?.bank_account_id && Number(pocket.bank_account_id) === Number(bankCheck.bankAccountId)) {
     return {
@@ -249,6 +262,7 @@ const getAll = async (req, res, next) => {
 const getById = async (req, res, next) => {
   try {
     await ensurePettyCashLockColumn();
+    await ensurePettyCashAffectSourceColumn();
     const branchId = await resolveAuthorizedBranch(req, res);
     if (!branchId) return;
 
@@ -373,6 +387,7 @@ const getById = async (req, res, next) => {
           DATE_FORMAT(ft.transfer_date, '%Y-%m-%d') AS transaction_date,
           ft.lampiran,
           ? AS bank_account_id,
+          1 AS affect_source_balance,
           ? AS bank_account_name,
           NULL AS bank_account_number,
           NULL AS source_transaction_id,
@@ -425,7 +440,11 @@ const getById = async (req, res, next) => {
     const transactions = [...pctRows, ...ftRows]
       .map((tx) => ({
         ...tx,
-        amount: parseFloat(tx.amount) || 0
+        amount: parseFloat(tx.amount) || 0,
+        affect_source_balance:
+          tx.affect_source_balance === undefined || tx.affect_source_balance === null
+            ? true
+            : Boolean(Number(tx.affect_source_balance))
       }))
       .sort((a, b) => {
         const dA = String(a.transaction_date || '').slice(0, 10);
@@ -926,6 +945,7 @@ const deleteExpense = async (req, res, next) => {
  */
 const createIncome = async (req, res, next) => {
   try {
+    await ensurePettyCashAffectSourceColumn();
     const branchId = await resolveAuthorizedBranch(req, res);
     if (!branchId) return;
 
@@ -938,6 +958,7 @@ const createIncome = async (req, res, next) => {
         ? JSON.stringify(req.body.lampiran)
         : String(req.body.lampiran)
       : null;
+    const affectSourceBalance = normalizeAffectSourceFlag(req.body?.affect_source_balance, 1);
 
     if (!amount || isNaN(amount) || amount <= 0) {
       return res.status(400).json({ success: false, message: 'Nominal pemasukan harus lebih dari 0' });
@@ -951,15 +972,17 @@ const createIncome = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Kas Kecil tidak ditemukan' });
     }
 
-    const incomeBank = await resolveIncomeBankAccount(req.body?.bank_account_id, branchId, existing[0]);
+    const incomeBank = await resolveIncomeBankAccount(req.body?.bank_account_id, branchId, existing[0], {
+      requireBankAccount: affectSourceBalance === 1
+    });
     if (incomeBank.error) {
       return res.status(400).json({ success: false, message: incomeBank.error });
     }
 
     const result = await query(
-      `INSERT INTO petty_cash_transactions (petty_cash_id, branch_id, type, amount, description, transaction_date, lampiran, bank_account_id, created_by)
-       VALUES (?, ?, 'topup', ?, ?, ?, ?, ?, ?)`,
-      [pettyCashId, branchId, amount, description, transactionDate, lampiran, incomeBank.bankAccountId, req.userId || null]
+      `INSERT INTO petty_cash_transactions (petty_cash_id, branch_id, type, amount, description, transaction_date, lampiran, bank_account_id, affect_source_balance, created_by)
+       VALUES (?, ?, 'topup', ?, ?, ?, ?, ?, ?, ?)`,
+      [pettyCashId, branchId, amount, description, transactionDate, lampiran, incomeBank.bankAccountId, affectSourceBalance, req.userId || null]
     );
 
     const [created] = await query(
@@ -973,7 +996,11 @@ const createIncome = async (req, res, next) => {
     res.status(201).json({
       success: true,
       message: 'Pemasukan Kas Kecil berhasil dicatat',
-      data: { ...created, amount: parseFloat(created.amount) || 0 }
+      data: {
+        ...created,
+        amount: parseFloat(created.amount) || 0,
+        affect_source_balance: Boolean(Number(created.affect_source_balance))
+      }
     });
   } catch (error) {
     next(error);
@@ -986,6 +1013,7 @@ const createIncome = async (req, res, next) => {
  */
 const updateIncome = async (req, res, next) => {
   try {
+    await ensurePettyCashAffectSourceColumn();
     const branchId = await resolveAuthorizedBranch(req, res);
     if (!branchId) return;
 
@@ -1027,21 +1055,32 @@ const updateIncome = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Nominal pemasukan harus lebih dari 0' });
     }
 
+    const existingAffectSource =
+      rows[0].affect_source_balance === undefined || rows[0].affect_source_balance === null
+        ? 1
+        : Number(rows[0].affect_source_balance) ? 1 : 0;
+    const nextAffectSourceBalance =
+      req.body?.affect_source_balance !== undefined
+        ? normalizeAffectSourceFlag(req.body.affect_source_balance, 1)
+        : existingAffectSource;
+
     let nextBankAccountId = rows[0].bank_account_id;
     if (req.body?.bank_account_id !== undefined) {
-      const incomeBank = await resolveIncomeBankAccount(req.body.bank_account_id, branchId, pockets[0]);
+      const incomeBank = await resolveIncomeBankAccount(req.body.bank_account_id, branchId, pockets[0], {
+        requireBankAccount: nextAffectSourceBalance === 1
+      });
       if (incomeBank.error) {
         return res.status(400).json({ success: false, message: incomeBank.error });
       }
       nextBankAccountId = incomeBank.bankAccountId;
     }
-    if (!nextBankAccountId) {
+    if (nextAffectSourceBalance === 1 && !nextBankAccountId) {
       return res.status(400).json({ success: false, message: 'Rekening sumber wajib dipilih' });
     }
 
     await query(
       `UPDATE petty_cash_transactions
-       SET amount = ?, description = ?, transaction_date = ?, lampiran = ?, bank_account_id = ?
+       SET amount = ?, description = ?, transaction_date = ?, lampiran = ?, bank_account_id = ?, affect_source_balance = ?
        WHERE id = ? AND petty_cash_id = ? AND branch_id = ?`,
       [
         amount,
@@ -1049,6 +1088,7 @@ const updateIncome = async (req, res, next) => {
         transactionDate || rows[0].transaction_date,
         lampiran !== undefined ? lampiran : rows[0].lampiran,
         nextBankAccountId,
+        nextAffectSourceBalance,
         txId,
         pettyCashId,
         branchId
@@ -1066,7 +1106,11 @@ const updateIncome = async (req, res, next) => {
     res.json({
       success: true,
       message: 'Pemasukan Kas Kecil berhasil diperbarui',
-      data: { ...updated, amount: parseFloat(updated.amount) || 0 }
+      data: {
+        ...updated,
+        amount: parseFloat(updated.amount) || 0,
+        affect_source_balance: Boolean(Number(updated.affect_source_balance))
+      }
     });
   } catch (error) {
     next(error);

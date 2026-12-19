@@ -4,6 +4,7 @@ const { ensurePettyCashLockColumn, normalizeLockBankFlag } = require('../utils/p
 // Opsi 1: Exclude payment methods configured with is_dp_settlement = 1 from transaction_income_details (already credited from dp_deposit on transfer date)
 const DP_METHOD_EXCLUDE_SQL = `COALESCE(pm_tid.is_dp_settlement, 0) = 0`;
 const DP_DEPOSIT_DATE_SQL = `COALESCE(cro.dp_transfer_date, cro.settlement_transfer_date, cdr.report_date)`;
+const CASHIER_REFUND_DATE_SQL = `COALESCE(crr.refund_date, cdr.report_date)`;
 const DP_DEPOSIT_RECEIVED_SQL = `
   CASE
     WHEN cro.dp_amount > 0 AND cro.settlement_transfer_date IS NULL
@@ -259,6 +260,18 @@ const BALANCE_SQL = `
                AND (ba.initial_balance_date IS NULL OR DATE(pct.transaction_date) >= ba.initial_balance_date)),
             0
           )
+          -
+          COALESCE(
+            (SELECT SUM(crr.refund_amount)
+             FROM cashier_report_refunds crr
+             JOIN cashier_daily_reports cdr ON crr.report_id = cdr.id
+             WHERE crr.bank_account_id = ba.id
+               AND cdr.status != 'draft'
+               AND crr.refund_status = 'sudah_refund'
+               AND crr.refund_amount > 0
+               AND (ba.initial_balance_date IS NULL OR ${CASHIER_REFUND_DATE_SQL} >= ba.initial_balance_date)),
+            0
+          )
           +
           COALESCE(
             (SELECT SUM(ft.amount)
@@ -296,6 +309,7 @@ const BALANCE_SQL = `
              JOIN petty_cashes pc ON pct.petty_cash_id = pc.id
              WHERE pct.bank_account_id = ba.id
                AND pct.type = 'topup'
+               AND pct.affect_source_balance = 1
                AND pct.status_deleted = 0
                AND pc.status_deleted = 0
                AND (ba.initial_balance_date IS NULL OR DATE(pct.transaction_date) >= ba.initial_balance_date)),
@@ -756,6 +770,7 @@ class BankAccount {
 
     const txDateFilter = buildDateFilter('DATE(t.transaction_date)');
     const dpDateFilter = buildDateFilter(DP_DEPOSIT_DATE_SQL);
+    const refundDateFilter = buildDateFilter(CASHIER_REFUND_DATE_SQL);
     const cdrDateFilter = buildDateFilter('cdr.report_date');
     const pctDateFilter = buildDateFilter('DATE(pct.transaction_date)');
     const ftDateFilter = buildDateFilter('DATE(ft.transfer_date)');
@@ -871,6 +886,21 @@ class BankAccount {
     `;
     const pettyCashExpParams = [id, ...pctDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
+    const cashierRefundsSql = `
+      SELECT
+        COALESCE(SUM(crr.refund_amount), 0) as total,
+        COUNT(crr.id) as count
+      FROM cashier_report_refunds crr
+      JOIN cashier_daily_reports cdr ON crr.report_id = cdr.id
+      WHERE crr.bank_account_id = ?
+        AND cdr.status != 'draft'
+        AND crr.refund_status = 'sudah_refund'
+        AND crr.refund_amount > 0
+        ${refundDateFilter.sql}
+        ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
+    `;
+    const cashierRefundsParams = [id, ...refundDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
+
     // 4. Fund Transfers & Linked Petty Cash Top-Ups Incoming Summary
     const transfersInSql = `
       SELECT 
@@ -920,6 +950,7 @@ class BankAccount {
       JOIN petty_cashes pc ON pct.petty_cash_id = pc.id
       WHERE pct.bank_account_id = ?
         AND pct.type = 'topup'
+        AND pct.affect_source_balance = 1
         AND pct.status_deleted = 0
         AND pc.status_deleted = 0
         ${pctDateFilter.sql}
@@ -934,6 +965,7 @@ class BankAccount {
       [adminOngkirSummary],
       [expenses],
       [pettyCashExpenses],
+      [cashierRefunds],
       [transfersIn],
       [pettyCashTopupsIn],
       [transfersOut],
@@ -945,6 +977,7 @@ class BankAccount {
       query(adminOngkirSummarySql, adminOngkirParams),
       query(expensesSql, expensesParams),
       query(pettyCashExpensesSql, pettyCashExpParams),
+      query(cashierRefundsSql, cashierRefundsParams),
       query(transfersInSql, transfersInParams),
       query(pettyCashTopupsInSql, pettyCashTopupParams),
       query(transfersOutSql, transfersOutParams),
@@ -965,8 +998,14 @@ class BankAccount {
       Number(incomeDetails?.total || 0) +
       Number(dpDeposits?.total || 0) +
       adminOngkirTotal;
-    const totalExpense = Number(expenses?.total || 0) + Number(pettyCashExpenses?.total || 0);
-    const totalExpenseCount = Number(expenses?.count || 0) + Number(pettyCashExpenses?.count || 0);
+    const totalExpense =
+      Number(expenses?.total || 0) +
+      Number(pettyCashExpenses?.total || 0) +
+      Number(cashierRefunds?.total || 0);
+    const totalExpenseCount =
+      Number(expenses?.count || 0) +
+      Number(pettyCashExpenses?.count || 0) +
+      Number(cashierRefunds?.count || 0);
     const totalTransferIn = Number(transfersIn?.total || 0) + Number(pettyCashTopupsIn?.total || 0);
     const totalTransferInCount = Number(transfersIn?.count || 0) + Number(pettyCashTopupsIn?.count || 0);
     const totalTransferOut = Number(transfersOut?.total || 0) + Number(pettyCashTopupsOut?.total || 0);
@@ -1352,6 +1391,52 @@ class BankAccount {
     if (startDate) adminOngkirBcaC1MutParams.push(startDate);
     if (endDate) adminOngkirBcaC1MutParams.push(endDate);
 
+    let cashierRefundMutQuery = `
+      SELECT
+        CONCAT('cashier_refund_', crr.id) as unique_id,
+        crr.report_id as reference_id,
+        'cashier_refund' as source_type,
+        'expense' as mutation_type,
+        crr.refund_amount as amount,
+        DATE_FORMAT(${CASHIER_REFUND_DATE_SQL}, '%Y-%m-%d') as date,
+        DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date,
+        crr.created_at,
+        CONCAT('Refund (', COALESCE(pm.name, crr.payment_channel, 'Laporan Kasir'), ')') as category_name,
+        CONCAT(
+          'Refund ',
+          COALESCE(NULLIF(crr.customer_name, ''), '-'),
+          CASE WHEN crr.account_holder_name IS NOT NULL AND crr.account_holder_name != '' THEN CONCAT(' (', crr.account_holder_name, ')') ELSE '' END,
+          CASE WHEN crr.notes IS NOT NULL AND crr.notes != '' THEN CONCAT(' — ', crr.notes) ELSE '' END
+        ) as description,
+        cdr.created_by_names as user_name,
+        NULL as lampiran,
+        NULL as from_account_name,
+        NULL as to_account_name,
+        cdr.branch_id,
+        br.name as branch_name
+      FROM cashier_report_refunds crr
+      JOIN cashier_daily_reports cdr ON crr.report_id = cdr.id
+      LEFT JOIN payment_methods pm ON crr.payment_method_id = pm.id
+      LEFT JOIN branches br ON cdr.branch_id = br.id
+      WHERE crr.bank_account_id = ?
+        AND cdr.status != 'draft'
+        AND crr.refund_status = 'sudah_refund'
+        AND crr.refund_amount > 0
+    `;
+    const cashierRefundMutParams = [id];
+    if (validFilterBranchId) {
+      cashierRefundMutQuery += ' AND cdr.branch_id = ?';
+      cashierRefundMutParams.push(validFilterBranchId);
+    }
+    if (startDate) {
+      cashierRefundMutQuery += ` AND ${CASHIER_REFUND_DATE_SQL} >= ?`;
+      cashierRefundMutParams.push(startDate);
+    }
+    if (endDate) {
+      cashierRefundMutQuery += ` AND ${CASHIER_REFUND_DATE_SQL} <= ?`;
+      cashierRefundMutParams.push(endDate);
+    }
+
     let ftQuery = `
       SELECT 
         CONCAT(CASE WHEN ft.to_bank_account_id = ? THEN 'ft_in_' ELSE 'ft_out_' END, ft.id) as unique_id,
@@ -1500,6 +1585,7 @@ class BankAccount {
       LEFT JOIN branches br ON pct.branch_id = br.id
       WHERE pct.bank_account_id = ?
         AND pct.type = 'topup'
+        AND pct.affect_source_balance = 1
         AND pct.status_deleted = 0
         AND pc.status_deleted = 0
     `;
@@ -1520,7 +1606,7 @@ class BankAccount {
     // Per-branch net contribution breakdown (useful for shared accounts, including savings)
     let branchBreakdown = [];
     if (account.is_shared && Array.isArray(account.shared_branches) && account.shared_branches.length > 1) {
-      const [bIncDir, bIncDet, bDpDep, bAdminOngkir, bExp, bPcExp, bFtIn, bPcTopupIn, bFtOut, bPcTopupOut, bSavingsAlloc] = await Promise.all([
+      const [bIncDir, bIncDet, bDpDep, bAdminOngkir, bExp, bPcExp, bCashierRefund, bFtIn, bPcTopupIn, bFtOut, bPcTopupOut, bSavingsAlloc] = await Promise.all([
         query(
           `SELECT t.branch_id, COALESCE(SUM(CASE WHEN (t.is_debt_payment = 1 OR t.is_debt_payment = true) THEN COALESCE(t.paid_amount, 0) ELSE t.amount END), 0) as total
            FROM transactions t
@@ -1586,6 +1672,18 @@ class BankAccount {
           cutoffDate ? [id, cutoffDate] : [id]
         ),
         query(
+          `SELECT cdr.branch_id, COALESCE(SUM(crr.refund_amount), 0) as total
+           FROM cashier_report_refunds crr
+           JOIN cashier_daily_reports cdr ON crr.report_id = cdr.id
+           WHERE crr.bank_account_id = ?
+             AND cdr.status != 'draft'
+             AND crr.refund_status = 'sudah_refund'
+             AND crr.refund_amount > 0
+           ${cutoffDate ? `AND ${CASHIER_REFUND_DATE_SQL} >= ?` : ''}
+           GROUP BY cdr.branch_id`,
+          cutoffDate ? [id, cutoffDate] : [id]
+        ),
+        query(
           `SELECT ft.branch_id, COALESCE(SUM(ft.amount), 0) as total
            FROM fund_transfers ft
            WHERE ft.to_bank_account_id = ? AND ft.status_deleted = 0
@@ -1614,7 +1712,7 @@ class BankAccount {
           `SELECT pct.branch_id, COALESCE(SUM(pct.amount), 0) as total
            FROM petty_cash_transactions pct
            JOIN petty_cashes pc ON pct.petty_cash_id = pc.id
-           WHERE pct.bank_account_id = ? AND pct.type = 'topup' AND pct.status_deleted = 0 AND pc.status_deleted = 0
+           WHERE pct.bank_account_id = ? AND pct.type = 'topup' AND pct.affect_source_balance = 1 AND pct.status_deleted = 0 AND pc.status_deleted = 0
            ${cutoffDate ? 'AND DATE(pct.transaction_date) >= ?' : ''}
            GROUP BY pct.branch_id`,
           cutoffDate ? [id, cutoffDate] : [id]
@@ -1651,6 +1749,7 @@ class BankAccount {
       );
       const mExp = toMap(bExp);
       const mPcExp = toMap(bPcExp);
+      const mCashierRefund = toMap(bCashierRefund);
       const mFtIn = toMap(bFtIn);
       const mPcTopupIn = toMap(bPcTopupIn);
       const mFtOut = toMap(bFtOut);
@@ -1665,7 +1764,7 @@ class BankAccount {
           (mIncDet.get(bId) || 0) +
           (mDpDep.get(bId) || 0) +
           (mAdminOngkir.get(bId) || 0);
-        const exp = (mExp.get(bId) || 0) + (mPcExp.get(bId) || 0);
+        const exp = (mExp.get(bId) || 0) + (mPcExp.get(bId) || 0) + (mCashierRefund.get(bId) || 0);
         const trIn = (mFtIn.get(bId) || 0) + (mPcTopupIn.get(bId) || 0);
         const trOut = (mFtOut.get(bId) || 0) + (mPcTopupOut.get(bId) || 0);
         const initPortion = bId === Number(account.branch_id) ? initialBalance : 0;
@@ -1692,6 +1791,7 @@ class BankAccount {
       adminOngkirBcaResults,
       adminOngkirBcaC1Results,
       adminOngkirMandiriResults,
+      cashierRefundResults,
       ftResults,
       pctResults,
       pctTopupResults,
@@ -1703,6 +1803,7 @@ class BankAccount {
       query(adminOngkirBcaMutQuery, adminOngkirBcaMutParams),
       query(adminOngkirBcaC1MutQuery, adminOngkirBcaC1MutParams),
       query(adminOngkirMandiriMutQuery, adminOngkirMandiriMutParams),
+      query(cashierRefundMutQuery, cashierRefundMutParams),
       query(ftQuery, ftParams),
       query(pctQuery, pctParams),
       query(pctTopupQuery, pctTopupParams),
@@ -1716,6 +1817,7 @@ class BankAccount {
       ...adminOngkirBcaResults,
       ...adminOngkirBcaC1Results,
       ...adminOngkirMandiriResults,
+      ...cashierRefundResults,
       ...ftResults,
       ...pctResults,
       ...pctTopupResults,

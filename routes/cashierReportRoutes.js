@@ -28,6 +28,11 @@ router.get('/orders/template-excel', cashierReportController.downloadOrderExcelT
 router.post('/orders/preview-excel', uploadMemory.single('file'), cashierReportController.previewOrderExcel);
 router.put('/:reportId/sales-channels', cashierReportController.updateSalesChannels);
 router.put('/orders/:orderId/verify', cashierReportController.toggleOrderVerification);
+router.post('/:reportId/refunds', cashierReportController.createRefundItem);
+router.put('/refunds/:refundId', cashierReportController.updateRefundItem);
+router.delete('/refunds/:refundId', cashierReportController.deleteRefundItem);
+router.put('/refunds/:refundId/verify', cashierReportController.toggleRefundVerification);
+router.put('/refunds/:refundId/status', cashierReportController.updateRefundStatus);
 router.post('/:reportId/piutang', cashierReportController.createPiutangItem);
 router.put('/piutang/:itemId', cashierReportController.updatePiutangItem);
 router.delete('/piutang/:itemId', cashierReportController.deletePiutangItem);
