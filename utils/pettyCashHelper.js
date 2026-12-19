@@ -2,6 +2,7 @@ const { query } = require('../config/database');
 
 let lockColReadyPromise = null;
 let affectSourceColReadyPromise = null;
+let sourceEffectColReadyPromise = null;
 
 /**
  * Ensures `petty_cashes.lock_bank_account` exists even if migrations have not been run yet.
@@ -62,6 +63,42 @@ async function ensurePettyCashAffectSourceColumn() {
 }
 
 /**
+ * Ensures `petty_cash_transactions.source_balance_effect` exists even if migrations have not been run yet.
+ */
+async function ensurePettyCashSourceBalanceEffectColumn() {
+  await ensurePettyCashAffectSourceColumn();
+  if (!sourceEffectColReadyPromise) {
+    sourceEffectColReadyPromise = (async () => {
+      try {
+        const cols = await query(
+          `SELECT COLUMN_NAME
+           FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE()
+             AND TABLE_NAME = 'petty_cash_transactions'
+             AND COLUMN_NAME = 'source_balance_effect'`
+        );
+        if (!cols || cols.length === 0) {
+          await query(
+            `ALTER TABLE petty_cash_transactions
+             ADD COLUMN source_balance_effect ENUM('subtract', 'add', 'none') NOT NULL DEFAULT 'subtract'
+             AFTER affect_source_balance`
+          );
+          await query(
+            `UPDATE petty_cash_transactions
+             SET source_balance_effect = 'none'
+             WHERE affect_source_balance = 0`
+          );
+        }
+      } catch (err) {
+        sourceEffectColReadyPromise = null;
+        throw err;
+      }
+    })();
+  }
+  return sourceEffectColReadyPromise;
+}
+
+/**
  * Normalizes the lock_bank_account flag; unlinked pockets can never be locked.
  */
 function normalizeLockBankFlag(rawValue, bankAccountId) {
@@ -82,9 +119,28 @@ function normalizeAffectSourceFlag(rawValue, defaultValue = 1) {
   return 1;
 }
 
+/**
+ * Normalizes source_balance_effect ('subtract' | 'add' | 'none').
+ * Falls back to legacy affect_source_balance flag when source_balance_effect is omitted.
+ */
+function normalizeSourceBalanceEffect(rawEffect, rawAffectFlag, defaultValue = 'subtract') {
+  if (rawEffect !== undefined && rawEffect !== null && rawEffect !== '') {
+    const normalized = String(rawEffect).trim().toLowerCase();
+    if (normalized === 'subtract' || normalized === 'add' || normalized === 'none') {
+      return normalized;
+    }
+  }
+  if (rawAffectFlag !== undefined && rawAffectFlag !== null) {
+    return normalizeAffectSourceFlag(rawAffectFlag, 1) === 0 ? 'none' : 'subtract';
+  }
+  return defaultValue;
+}
+
 module.exports = {
   ensurePettyCashLockColumn,
   ensurePettyCashAffectSourceColumn,
+  ensurePettyCashSourceBalanceEffectColumn,
   normalizeLockBankFlag,
-  normalizeAffectSourceFlag
+  normalizeAffectSourceFlag,
+  normalizeSourceBalanceEffect
 };
