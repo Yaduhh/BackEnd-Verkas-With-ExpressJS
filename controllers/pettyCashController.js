@@ -68,7 +68,7 @@ async function resolveValidBankAccount(rawBankAccountId, branchId) {
     return { error: 'Rekening tidak ditemukan di buku kas ini' };
   }
   if (rows[0].type === 'savings') {
-    return { error: 'Rekening bertipe Simpanan tidak dapat dipakai untuk Kas Kecil' };
+    return { error: 'Rekening bertipe Simpanan tidak dapat dipakai untuk Kas Penampung' };
   }
   return {
     provided: true,
@@ -105,12 +105,12 @@ async function resolveExpenseBankAccount(rawBankAccountId, branchId, pocket) {
       [pocket.bank_account_id, branchId, branchId]
     );
     if (!lockedRows || lockedRows.length === 0) {
-      return { error: 'Rekening yang dikunci pada Kas Kecil ini tidak aktif atau tidak ditemukan' };
+      return { error: 'Rekening yang dikunci pada Kas Penampung ini tidak aktif atau tidak ditemukan' };
     }
     const lockedName = lockedRows[0].name;
     if (bankCheck.provided && bankCheck.bankAccountId !== null && bankCheck.bankAccountId !== pocket.bank_account_id) {
       return {
-        error: `Pengeluaran Kas Kecil "${pocket.name}" dikunci hanya menggunakan rekening "${lockedName}"`
+        error: `Pengeluaran Kas Penampung "${pocket.name}" dikunci hanya menggunakan rekening "${lockedName}"`
       };
     }
     return { provided: true, locked: true, bankAccountId: pocket.bank_account_id };
@@ -146,7 +146,7 @@ async function resolveIncomeBankAccount(rawBankAccountId, branchId, pocket, { re
   }
   if (pocket?.bank_account_id && Number(pocket.bank_account_id) === Number(bankCheck.bankAccountId)) {
     return {
-      error: `Rekening "${bankCheck.bankAccountName || 'terhubung'}" terhubung ke Kas Kecil "${pocket.name || ''}". Pilih rekening lain sebagai sumber pemasukan.`
+      error: `Rekening "${bankCheck.bankAccountName || 'terhubung'}" terhubung ke Kas Penampung "${pocket.name || ''}". Pilih rekening lain sebagai sumber pemasukan.`
     };
   }
   return {
@@ -268,7 +268,7 @@ const getById = async (req, res, next) => {
 
     const pettyCashId = parseInt(req.params.id, 10);
     if (!pettyCashId || isNaN(pettyCashId)) {
-      return res.status(400).json({ success: false, message: 'ID Kas Kecil tidak valid' });
+      return res.status(400).json({ success: false, message: 'ID Kas Penampung tidak valid' });
     }
 
     const pockets = await query(
@@ -293,7 +293,7 @@ const getById = async (req, res, next) => {
     );
 
     if (!pockets || pockets.length === 0) {
-      return res.status(404).json({ success: false, message: 'Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Kas Penampung tidak ditemukan' });
     }
 
     const pocket = pockets[0];
@@ -511,7 +511,7 @@ const create = async (req, res, next) => {
     let initialBalance = hasInitialInput ? parseFloat(rawInitialBalance) : 0;
 
     if (!name) {
-      return res.status(400).json({ success: false, message: 'Nama Kas Kecil wajib diisi' });
+      return res.status(400).json({ success: false, message: 'Nama Kas Penampung wajib diisi' });
     }
     if (isNaN(initialBalance) || initialBalance < 0) {
       return res.status(400).json({ success: false, message: 'Saldo awal tidak valid' });
@@ -526,7 +526,7 @@ const create = async (req, res, next) => {
     if (wantsLock && !bankAccountId) {
       return res.status(400).json({
         success: false,
-        message: 'Mode kunci rekening hanya dapat diaktifkan jika Kas Kecil terhubung ke Rekening Bank & Cash'
+        message: 'Mode kunci rekening hanya dapat diaktifkan jika Kas Penampung terhubung ke Rekening Bank & Cash'
       });
     }
     const lockBankAccount = normalizeLockBankFlag(req.body?.lock_bank_account, bankAccountId);
@@ -539,7 +539,7 @@ const create = async (req, res, next) => {
       if (usedBy && usedBy.length > 0) {
         return res.status(400).json({
           success: false,
-          message: `Rekening "${bankCheck.bankAccountName}" sudah terhubung ke Kas Kecil "${usedBy[0].name}"`
+          message: `Rekening "${bankCheck.bankAccountName}" sudah terhubung ke Kas Penampung "${usedBy[0].name}"`
         });
       }
       if (!hasInitialInput && bankCheck.bankInitialBalance > 0) {
@@ -554,7 +554,7 @@ const create = async (req, res, next) => {
       [branchId, name]
     );
     if (existing && existing.length > 0) {
-      return res.status(400).json({ success: false, message: `Kas Kecil "${name}" sudah ada` });
+      return res.status(400).json({ success: false, message: `Kas Penampung "${name}" sudah ada` });
     }
 
     const result = await query(
@@ -572,7 +572,7 @@ const create = async (req, res, next) => {
 
     res.status(201).json({
       success: true,
-      message: 'Kas Kecil berhasil dibuat',
+      message: 'Kas Penampung berhasil dibuat',
       data: {
         ...created,
         lock_bank_account: Boolean(created.bank_account_id && created.lock_bank_account),
@@ -605,7 +605,7 @@ const update = async (req, res, next) => {
     let initialBalance = hasInitialBalance ? parseFloat(req.body.initial_balance) : undefined;
 
     if (!name) {
-      return res.status(400).json({ success: false, message: 'Nama Kas Kecil wajib diisi' });
+      return res.status(400).json({ success: false, message: 'Nama Kas Penampung wajib diisi' });
     }
     if (hasInitialBalance && (isNaN(initialBalance) || initialBalance < 0)) {
       return res.status(400).json({ success: false, message: 'Saldo awal tidak valid' });
@@ -616,7 +616,7 @@ const update = async (req, res, next) => {
       [pettyCashId, branchId]
     );
     if (!existing || existing.length === 0) {
-      return res.status(404).json({ success: false, message: 'Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Kas Penampung tidak ditemukan' });
     }
 
     const duplicate = await query(
@@ -624,7 +624,7 @@ const update = async (req, res, next) => {
       [branchId, name, pettyCashId]
     );
     if (duplicate && duplicate.length > 0) {
-      return res.status(400).json({ success: false, message: `Kas Kecil "${name}" sudah ada` });
+      return res.status(400).json({ success: false, message: `Kas Penampung "${name}" sudah ada` });
     }
 
     const bankCheck = await resolveValidBankAccount(req.body?.bank_account_id, branchId);
@@ -637,7 +637,7 @@ const update = async (req, res, next) => {
     if (hasLockInput && wantsLock && !targetBankAccountId) {
       return res.status(400).json({
         success: false,
-        message: 'Mode kunci rekening hanya dapat diaktifkan jika Kas Kecil terhubung ke Rekening Bank & Cash'
+        message: 'Mode kunci rekening hanya dapat diaktifkan jika Kas Penampung terhubung ke Rekening Bank & Cash'
       });
     }
 
@@ -649,7 +649,7 @@ const update = async (req, res, next) => {
       if (usedBy && usedBy.length > 0) {
         return res.status(400).json({
           success: false,
-          message: `Rekening sudah terhubung ke Kas Kecil "${usedBy[0].name}"`
+          message: `Rekening sudah terhubung ke Kas Penampung "${usedBy[0].name}"`
         });
       }
 
@@ -699,7 +699,7 @@ const update = async (req, res, next) => {
     );
     res.json({
       success: true,
-      message: 'Kas Kecil berhasil diperbarui',
+      message: 'Kas Penampung berhasil diperbarui',
       data: {
         ...updated,
         lock_bank_account: Boolean(updated.bank_account_id && updated.lock_bank_account)
@@ -725,7 +725,7 @@ const deletePettyCash = async (req, res, next) => {
       [pettyCashId, branchId]
     );
     if (!existing || existing.length === 0) {
-      return res.status(404).json({ success: false, message: 'Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Kas Penampung tidak ditemukan' });
     }
 
     const [balRow] = await query(
@@ -749,7 +749,7 @@ const deletePettyCash = async (req, res, next) => {
       branchId
     ]);
 
-    res.json({ success: true, message: 'Kas Kecil berhasil dihapus' });
+    res.json({ success: true, message: 'Kas Penampung berhasil dihapus' });
   } catch (error) {
     next(error);
   }
@@ -784,7 +784,7 @@ const createExpense = async (req, res, next) => {
       [pettyCashId, branchId]
     );
     if (!existing || existing.length === 0) {
-      return res.status(404).json({ success: false, message: 'Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Kas Penampung tidak ditemukan' });
     }
 
     const expBank = await resolveExpenseBankAccount(req.body?.bank_account_id, branchId, existing[0]);
@@ -809,7 +809,7 @@ const createExpense = async (req, res, next) => {
 
     res.status(201).json({
       success: true,
-      message: 'Pengeluaran Kas Kecil berhasil dicatat',
+      message: 'Pengeluaran Kas Penampung berhasil dicatat',
       data: {
         ...created,
         amount: parseFloat(created.amount) || 0
@@ -844,7 +844,7 @@ const updateExpense = async (req, res, next) => {
       [pettyCashId, branchId]
     );
     if (!pockets || pockets.length === 0) {
-      return res.status(404).json({ success: false, message: 'Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Kas Penampung tidak ditemukan' });
     }
 
     const rows = await query(
@@ -852,7 +852,7 @@ const updateExpense = async (req, res, next) => {
       [txId, pettyCashId, branchId]
     );
     if (!rows || rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Transaksi Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Transaksi Kas Penampung tidak ditemukan' });
     }
     if (rows[0].type === 'topup') {
       return res.status(400).json({
@@ -898,7 +898,7 @@ const updateExpense = async (req, res, next) => {
     );
     res.json({
       success: true,
-      message: 'Pengeluaran Kas Kecil berhasil diperbarui',
+      message: 'Pengeluaran Kas Penampung berhasil diperbarui',
       data: { ...updated, amount: parseFloat(updated.amount) || 0 }
     });
   } catch (error) {
@@ -923,7 +923,7 @@ const deleteExpense = async (req, res, next) => {
       [txId, pettyCashId, branchId]
     );
     if (!rows || rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Transaksi Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Transaksi Kas Penampung tidak ditemukan' });
     }
     if (rows[0].type === 'topup') {
       return res.status(400).json({
@@ -938,7 +938,7 @@ const deleteExpense = async (req, res, next) => {
       [now, txId, pettyCashId, branchId]
     );
 
-    res.json({ success: true, message: 'Pengeluaran Kas Kecil berhasil dihapus' });
+    res.json({ success: true, message: 'Pengeluaran Kas Penampung berhasil dihapus' });
   } catch (error) {
     next(error);
   }
@@ -980,7 +980,7 @@ const createIncome = async (req, res, next) => {
       [pettyCashId, branchId]
     );
     if (!existing || existing.length === 0) {
-      return res.status(404).json({ success: false, message: 'Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Kas Penampung tidak ditemukan' });
     }
 
     const incomeBank = await resolveIncomeBankAccount(req.body?.bank_account_id, branchId, existing[0], {
@@ -1023,7 +1023,7 @@ const createIncome = async (req, res, next) => {
 
     res.status(201).json({
       success: true,
-      message: 'Pemasukan Kas Kecil berhasil dicatat',
+      message: 'Pemasukan Kas Penampung berhasil dicatat',
       data: {
         ...created,
         amount: parseFloat(created.amount) || 0,
@@ -1060,7 +1060,7 @@ const updateIncome = async (req, res, next) => {
       [pettyCashId, branchId]
     );
     if (!pockets || pockets.length === 0) {
-      return res.status(404).json({ success: false, message: 'Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Kas Penampung tidak ditemukan' });
     }
 
     const rows = await query(
@@ -1068,10 +1068,10 @@ const updateIncome = async (req, res, next) => {
       [txId, pettyCashId, branchId]
     );
     if (!rows || rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Transaksi Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Transaksi Kas Penampung tidak ditemukan' });
     }
     if (rows[0].type !== 'topup') {
-      return res.status(400).json({ success: false, message: 'Transaksi ini bukan pemasukan Kas Kecil' });
+      return res.status(400).json({ success: false, message: 'Transaksi ini bukan pemasukan Kas Penampung' });
     }
     if (rows[0].source_transaction_id) {
       return res.status(400).json({
@@ -1144,7 +1144,7 @@ const updateIncome = async (req, res, next) => {
 
     res.json({
       success: true,
-      message: 'Pemasukan Kas Kecil berhasil diperbarui',
+      message: 'Pemasukan Kas Penampung berhasil diperbarui',
       data: {
         ...updated,
         amount: parseFloat(updated.amount) || 0,
@@ -1174,10 +1174,10 @@ const deleteIncome = async (req, res, next) => {
       [txId, pettyCashId, branchId]
     );
     if (!rows || rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Transaksi Kas Kecil tidak ditemukan' });
+      return res.status(404).json({ success: false, message: 'Transaksi Kas Penampung tidak ditemukan' });
     }
     if (rows[0].type !== 'topup') {
-      return res.status(400).json({ success: false, message: 'Transaksi ini bukan pemasukan Kas Kecil' });
+      return res.status(400).json({ success: false, message: 'Transaksi ini bukan pemasukan Kas Penampung' });
     }
     if (rows[0].source_transaction_id) {
       return res.status(400).json({
@@ -1192,7 +1192,7 @@ const deleteIncome = async (req, res, next) => {
       [now, txId, pettyCashId, branchId]
     );
 
-    res.json({ success: true, message: 'Pemasukan Kas Kecil berhasil dihapus' });
+    res.json({ success: true, message: 'Pemasukan Kas Penampung berhasil dihapus' });
   } catch (error) {
     next(error);
   }

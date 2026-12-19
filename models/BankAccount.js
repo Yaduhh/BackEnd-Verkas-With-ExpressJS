@@ -71,9 +71,68 @@ const ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL = `
   END
 `;
 
-const ADMIN_ONGKIR_BCA_BANK_SQL = `COALESCE(cdr.admin_ongkir_bca_bank_account_id, br_ongkir.cashier_default_ongkir_bca_bank_account_id)`;
+const ADMIN_ONGKIR_ROW_BANK_JOINS_SQL = `
+  LEFT JOIN payment_methods pm_ongkir_set ON pm_ongkir_set.id = cro.settlement_payment_method_id
+  LEFT JOIN bank_accounts ba_ongkir_set
+    ON ba_ongkir_set.id = COALESCE(cro.settlement_bank_account_id, pm_ongkir_set.default_bank_account_id)
+    AND ba_ongkir_set.status_deleted = 0
+  LEFT JOIN payment_methods pm_ongkir_dp ON pm_ongkir_dp.id = cro.dp_payment_method_id
+  LEFT JOIN bank_accounts ba_ongkir_dp
+    ON ba_ongkir_dp.id = COALESCE(cro.bank_account_id, pm_ongkir_dp.default_bank_account_id)
+    AND ba_ongkir_dp.status_deleted = 0
+`;
+
+function buildAdminOngkirBcaBankSql(branchAlias = 'br_ongkir') {
+  return `
+    CASE
+      WHEN COALESCE(${branchAlias}.cashier_order_template, 'outlet') <> 'toko_online'
+        AND ba_ongkir_set.id IS NOT NULL
+        AND (
+          LOWER(COALESCE(ba_ongkir_set.name, '')) LIKE '%bca%'
+          OR LOWER(COALESCE(cro.settlement_channel, '')) LIKE '%bca%'
+          OR LOWER(COALESCE(pm_ongkir_set.name, '')) LIKE '%bca%'
+        )
+        THEN ba_ongkir_set.id
+      WHEN COALESCE(${branchAlias}.cashier_order_template, 'outlet') <> 'toko_online'
+        AND ba_ongkir_dp.id IS NOT NULL
+        AND (
+          LOWER(COALESCE(ba_ongkir_dp.name, '')) LIKE '%bca%'
+          OR LOWER(COALESCE(cro.dp_channel, '')) LIKE '%bca%'
+          OR LOWER(COALESCE(pm_ongkir_dp.name, '')) LIKE '%bca%'
+        )
+        THEN ba_ongkir_dp.id
+      ELSE COALESCE(cdr.admin_ongkir_bca_bank_account_id, ${branchAlias}.cashier_default_ongkir_bca_bank_account_id)
+    END
+  `;
+}
+
+function buildAdminOngkirMandiriBankSql(branchAlias = 'br_ongkir') {
+  return `
+    CASE
+      WHEN COALESCE(${branchAlias}.cashier_order_template, 'outlet') <> 'toko_online'
+        AND ba_ongkir_set.id IS NOT NULL
+        AND (
+          LOWER(COALESCE(ba_ongkir_set.name, '')) LIKE '%mandiri%'
+          OR LOWER(COALESCE(cro.settlement_channel, '')) LIKE '%mandiri%'
+          OR LOWER(COALESCE(pm_ongkir_set.name, '')) LIKE '%mandiri%'
+        )
+        THEN ba_ongkir_set.id
+      WHEN COALESCE(${branchAlias}.cashier_order_template, 'outlet') <> 'toko_online'
+        AND ba_ongkir_dp.id IS NOT NULL
+        AND (
+          LOWER(COALESCE(ba_ongkir_dp.name, '')) LIKE '%mandiri%'
+          OR LOWER(COALESCE(cro.dp_channel, '')) LIKE '%mandiri%'
+          OR LOWER(COALESCE(pm_ongkir_dp.name, '')) LIKE '%mandiri%'
+        )
+        THEN ba_ongkir_dp.id
+      ELSE COALESCE(cdr.admin_ongkir_mandiri_bank_account_id, ${branchAlias}.cashier_default_ongkir_mandiri_bank_account_id)
+    END
+  `;
+}
+
+const ADMIN_ONGKIR_BCA_BANK_SQL = buildAdminOngkirBcaBankSql('br_ongkir');
 const ADMIN_ONGKIR_BCA_C1_BANK_SQL = `COALESCE(cdr.admin_ongkir_bca_c1_bank_account_id, br_ongkir.cashier_default_ongkir_bca_c1_bank_account_id)`;
-const ADMIN_ONGKIR_MANDIRI_BANK_SQL = `COALESCE(cdr.admin_ongkir_mandiri_bank_account_id, br_ongkir.cashier_default_ongkir_mandiri_bank_account_id)`;
+const ADMIN_ONGKIR_MANDIRI_BANK_SQL = buildAdminOngkirMandiriBankSql('br_ongkir');
 
 let columnsReadyPromise = null;
 
@@ -197,15 +256,15 @@ const BALANCE_SQL = `
           )
           +
           COALESCE(
-            (SELECT SUM(cro.ongkir_bca_amount)
+            (SELECT SUM(CASE WHEN ${ADMIN_ONGKIR_NO_LINKED_DP_SQL} THEN cro.ongkir_bca_amount ELSE 0 END)
              FROM cashier_report_orders cro
              JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
              LEFT JOIN branches br_ongkir ON br_ongkir.id = cdr.branch_id
+             ${ADMIN_ONGKIR_ROW_BANK_JOINS_SQL}
              WHERE ${ADMIN_ONGKIR_BCA_BANK_SQL} = ba.id
                AND cdr.status <> 'draft'
                AND cro.order_section = 'admin_pesanan'
                AND cro.ongkir_bca_amount > 0
-               AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
                AND (ba.initial_balance_date IS NULL OR cdr.report_date >= ba.initial_balance_date)),
             0
           )
@@ -225,15 +284,15 @@ const BALANCE_SQL = `
           )
           +
           COALESCE(
-            (SELECT SUM(cro.ongkir_mandiri_amount)
+            (SELECT SUM(CASE WHEN ${ADMIN_ONGKIR_NO_LINKED_DP_SQL} THEN cro.ongkir_mandiri_amount ELSE 0 END)
              FROM cashier_report_orders cro
              JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
              LEFT JOIN branches br_ongkir ON br_ongkir.id = cdr.branch_id
+             ${ADMIN_ONGKIR_ROW_BANK_JOINS_SQL}
              WHERE ${ADMIN_ONGKIR_MANDIRI_BANK_SQL} = ba.id
                AND cdr.status <> 'draft'
                AND cro.order_section = 'admin_pesanan'
                AND cro.ongkir_mandiri_amount > 0
-               AND ${ADMIN_ONGKIR_NO_LINKED_DP_SQL}
                AND (ba.initial_balance_date IS NULL OR cdr.report_date >= ba.initial_balance_date)),
             0
           )
@@ -688,7 +747,7 @@ class BankAccount {
           [targetPcId, existing.branch_id]
         );
         if (!pcRows || pcRows.length === 0) {
-          throw new Error('Kantong Kas Kecil tidak ditemukan di buku kas ini');
+          throw new Error('Kantong Kas Penampung tidak ditemukan di buku kas ini');
         }
         // Clear any prior pocket linked to this bank account
         await query(
@@ -861,6 +920,7 @@ class BankAccount {
       FROM cashier_report_orders cro
       JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
       LEFT JOIN branches br_ongkir ON br_ongkir.id = cdr.branch_id
+      ${ADMIN_ONGKIR_ROW_BANK_JOINS_SQL}
       WHERE cro.order_section = 'admin_pesanan'
         AND cdr.status <> 'draft'
         AND (cro.ongkir_bca_amount > 0 OR cro.ongkir_mandiri_amount > 0 OR ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0)
@@ -1068,25 +1128,19 @@ class BankAccount {
     const trimmedSearch = (search || '').trim().toLowerCase();
     const hasSearchFilter = trimmedSearch !== '';
     const hasFlowFilter = hasDateFilter || hasSearchFilter;
-    const isPreCutoffPeriod = Boolean(!isSavings && cutoffDate && normalizedEndDate && normalizedEndDate < cutoffDate);
-    const needOpeningDelta = Boolean(
-      !isSavings &&
-      !isPreCutoffPeriod &&
-      normalizedStartDate &&
-      (!cutoffDate || normalizedStartDate > cutoffDate)
+    const isPureDateRange = Boolean(!isSavings && normalizedStartDate);
+    const isPreCutoffPeriod = Boolean(
+      !isSavings && !normalizedStartDate && cutoffDate && normalizedEndDate && normalizedEndDate < cutoffDate
     );
-    const effectivePeriodStart = !isSavings && !isPreCutoffPeriod
-      ? (cutoffDate && (!normalizedStartDate || normalizedStartDate < cutoffDate) ? cutoffDate : (normalizedStartDate || cutoffDate))
-      : normalizedStartDate;
+    const isEndDateCutoffBalance = Boolean(
+      !isSavings && !normalizedStartDate && normalizedEndDate && !isPreCutoffPeriod
+    );
 
-    // 1-5. All-time post-cutoff flow totals + optional opening delta & date-period flow (for running balance)
-    const [baseFlow, openingFlow, boundedPeriodFlow] = await Promise.all([
+    // 1-5. All-time post-cutoff flow totals + optional endDate cutoff-to-endDate flow
+    const [baseFlow, boundedPeriodFlow] = await Promise.all([
       this._getFlowTotals(id, { minDate: cutoffDate, validFilterBranchId }),
-      needOpeningDelta
-        ? this._getFlowTotals(id, { minDate: cutoffDate, maxDateExclusive: normalizedStartDate, validFilterBranchId })
-        : Promise.resolve(null),
-      !isSavings && hasDateFilter && !isPreCutoffPeriod && normalizedEndDate
-        ? this._getFlowTotals(id, { minDate: effectivePeriodStart, maxDate: normalizedEndDate, validFilterBranchId })
+      isEndDateCutoffBalance
+        ? this._getFlowTotals(id, { minDate: cutoffDate, maxDate: normalizedEndDate, validFilterBranchId })
         : Promise.resolve(null)
     ]);
 
@@ -1142,7 +1196,8 @@ class BankAccount {
       ? totalAllocations
       : roundMoney(effectiveInitialBalance + (totalIncome + totalTransferIn) - (totalExpense + totalTransferOut));
 
-    // Compute running balance for active date filter (respecting initial_balance & cutoffDate)
+    // Compute running balance only when filtering by endDate alone (from cut-off s/d endDate).
+    // When startDate is selected (startDate alone or startDate + endDate), compute purely from the selected date range without cut-off/opening balance.
     let periodOpeningBalance = null;
     let periodOpeningDate = null;
     let periodClosingBalance = null;
@@ -1150,27 +1205,13 @@ class BankAccount {
     let periodDateOutflow = null;
     let periodNetBalance = null;
 
-    if (!isSavings && hasDateFilter && !isPreCutoffPeriod) {
-      if (needOpeningDelta && openingFlow) {
-        periodOpeningBalance = roundMoney(effectiveInitialBalance + openingFlow.totalInflow - openingFlow.totalOutflow);
-        periodOpeningDate = normalizedStartDate;
-      } else {
-        periodOpeningBalance = roundMoney(effectiveInitialBalance);
-        periodOpeningDate = cutoffDate || null;
-      }
-
-      if (normalizedEndDate && boundedPeriodFlow) {
-        periodDateInflow = roundMoney(boundedPeriodFlow.totalInflow);
-        periodDateOutflow = roundMoney(boundedPeriodFlow.totalOutflow);
-        periodNetBalance = roundMoney(periodDateInflow - periodDateOutflow);
-        periodClosingBalance = roundMoney(periodOpeningBalance + periodNetBalance);
-      } else {
-        // No endDate: runs through latest data, so closing balance equals current synced balance
-        periodDateInflow = roundMoney(baseFlow.totalInflow - (openingFlow ? openingFlow.totalInflow : 0));
-        periodDateOutflow = roundMoney(baseFlow.totalOutflow - (openingFlow ? openingFlow.totalOutflow : 0));
-        periodNetBalance = roundMoney(periodDateInflow - periodDateOutflow);
-        periodClosingBalance = calculatedBalance;
-      }
+    if (isEndDateCutoffBalance && boundedPeriodFlow) {
+      periodOpeningBalance = roundMoney(effectiveInitialBalance);
+      periodOpeningDate = cutoffDate || null;
+      periodDateInflow = roundMoney(boundedPeriodFlow.totalInflow);
+      periodDateOutflow = roundMoney(boundedPeriodFlow.totalOutflow);
+      periodNetBalance = roundMoney(periodDateInflow - periodDateOutflow);
+      periodClosingBalance = roundMoney(periodOpeningBalance + periodNetBalance);
     }
 
     startDate = normalizedStartDate;
@@ -1325,7 +1366,8 @@ class BankAccount {
       FROM cashier_report_orders cro
       JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
       LEFT JOIN branches br ON br.id = cdr.branch_id
-      WHERE COALESCE(cdr.admin_ongkir_bca_bank_account_id, br.cashier_default_ongkir_bca_bank_account_id) = ?
+      ${ADMIN_ONGKIR_ROW_BANK_JOINS_SQL}
+      WHERE ${buildAdminOngkirBcaBankSql('br')} = ?
         AND cdr.status <> 'draft'
         AND cro.order_section = 'admin_pesanan'
         AND cro.ongkir_bca_amount > 0
@@ -1361,7 +1403,8 @@ class BankAccount {
       FROM cashier_report_orders cro
       JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
       LEFT JOIN branches br ON br.id = cdr.branch_id
-      WHERE COALESCE(cdr.admin_ongkir_mandiri_bank_account_id, br.cashier_default_ongkir_mandiri_bank_account_id) = ?
+      ${ADMIN_ONGKIR_ROW_BANK_JOINS_SQL}
+      WHERE ${buildAdminOngkirMandiriBankSql('br')} = ?
         AND cdr.status <> 'draft'
         AND cro.order_section = 'admin_pesanan'
         AND cro.ongkir_mandiri_amount > 0
@@ -1506,7 +1549,7 @@ class BankAccount {
         pct.amount as amount,
         DATE_FORMAT(pct.transaction_date, '%Y-%m-%d') as date,
         pct.created_at,
-        CONCAT('Kas Kecil: ', COALESCE(pc.name, '-')) as category_name,
+        CONCAT('Kas Penampung: ', COALESCE(pc.name, '-')) as category_name,
         pct.description as description,
         COALESCE(u.name, u.email) as user_name,
         pct.lampiran,
@@ -1546,7 +1589,7 @@ class BankAccount {
         pct.amount as amount,
         DATE_FORMAT(pct.transaction_date, '%Y-%m-%d') as date,
         pct.created_at,
-        CONCAT('Top-Up Kas Kecil: ', COALESCE(pc.name, '-')) as category_name,
+        CONCAT('Top-Up Kas Penampung: ', COALESCE(pc.name, '-')) as category_name,
         COALESCE(pct.description, t.note) as description,
         COALESCE(u.name, u.email) as user_name,
         COALESCE(pct.lampiran, t.lampiran) as lampiran,
@@ -1589,7 +1632,7 @@ class BankAccount {
         pct.amount as amount,
         DATE_FORMAT(pct.transaction_date, '%Y-%m-%d') as date,
         pct.created_at,
-        CONCAT('Transfer ke Kas Kecil: ', COALESCE(pc.name, '-')) as category_name,
+        CONCAT('Transfer ke Kas Penampung: ', COALESCE(pc.name, '-')) as category_name,
         COALESCE(pct.description, t.note) as description,
         COALESCE(u.name, u.email) as user_name,
         COALESCE(pct.lampiran, t.lampiran) as lampiran,
@@ -1633,7 +1676,7 @@ class BankAccount {
         pct.amount as amount,
         DATE_FORMAT(pct.transaction_date, '%Y-%m-%d') as date,
         pct.created_at,
-        CONCAT('Pemasukan Kas Kecil: ', COALESCE(pc.name, '-')) as category_name,
+        CONCAT('Pemasukan Kas Penampung: ', COALESCE(pc.name, '-')) as category_name,
         COALESCE(pct.description, t.note) as description,
         COALESCE(u.name, u.email) as user_name,
         COALESCE(pct.lampiran, t.lampiran) as lampiran,
@@ -1711,6 +1754,7 @@ class BankAccount {
            FROM cashier_report_orders cro
            JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
            LEFT JOIN branches br_ongkir ON br_ongkir.id = cdr.branch_id
+           ${ADMIN_ONGKIR_ROW_BANK_JOINS_SQL}
            WHERE cro.order_section = 'admin_pesanan'
              AND cdr.status <> 'draft'
              AND (cro.ongkir_bca_amount > 0 OR cro.ongkir_mandiri_amount > 0 OR ${ADMIN_ONGKIR_BCA_C1_AMOUNT_SQL} > 0)
@@ -1913,10 +1957,9 @@ class BankAccount {
     }
 
     // Compute stats cards breakdown:
-    // - Always exclude pre-cut-off rows unless the user explicitly filtered a date range entirely before cut-off.
-    // - When date range or search is active, stats reflect the filtered mutations (before type-tab filter).
-    // - When unfiltered, stats reflect all post-cut-off mutations (matching the synced balance ledger).
-    const statsSourceMutations = (!isSavings && cutoffDate && !isPreCutoffPeriod)
+    // - When startDate is selected (pure date range) or date range is entirely pre-cut-off, include all rows in the filtered range without cut-off clipping.
+    // - Otherwise (unfiltered or endDate-only >= cut-off), exclude pre-cut-off rows so stats match the cut-off synced balance ledger.
+    const statsSourceMutations = (!isSavings && cutoffDate && !isPreCutoffPeriod && !isPureDateRange)
       ? allMutations.filter(m => !m.date || m.date >= cutoffDate)
       : allMutations;
 
@@ -2003,8 +2046,12 @@ class BankAccount {
       ...m,
       amount: Number(m.amount),
       lampiran: extractAttachmentUrls(m.lampiran),
-      is_before_cutoff: Boolean(cutoffDate && m.date && m.date < cutoffDate)
+      is_before_cutoff: Boolean(!isPureDateRange && cutoffDate && m.date && m.date < cutoffDate)
     }));
+
+    const filteredInflow = roundMoney(statsIncome + statsTransferIn);
+    const filteredOutflow = roundMoney(statsExpense + statsTransferOut);
+    const filteredNetBalance = roundMoney(filteredInflow - filteredOutflow);
 
     return {
       account,
@@ -2032,13 +2079,14 @@ class BankAccount {
         is_date_filtered: hasDateFilter,
         is_search_filtered: hasSearchFilter,
         is_pre_cutoff_period: isPreCutoffPeriod,
-        filtered_net_balance: roundMoney((statsIncome + statsTransferIn) - (statsExpense + statsTransferOut)),
+        is_pure_date_range: isPureDateRange,
+        filtered_net_balance: filteredNetBalance,
         period_opening_balance: periodOpeningBalance,
         period_opening_date: periodOpeningDate,
         period_closing_balance: periodClosingBalance,
-        period_inflow: periodDateInflow,
-        period_outflow: periodDateOutflow,
-        period_net_balance: periodNetBalance,
+        period_inflow: isPureDateRange ? filteredInflow : periodDateInflow,
+        period_outflow: isPureDateRange ? filteredOutflow : periodDateOutflow,
+        period_net_balance: isPureDateRange ? filteredNetBalance : periodNetBalance,
         balance_total_inflow: roundMoney(totalIncome + totalTransferIn),
         balance_total_outflow: roundMoney(totalExpense + totalTransferOut),
         balance_mutation_count: Number(directIncome.count || 0) + Number(incomeDetails.count || 0) + Number(dpDeposits.count || 0) + adminOngkirCount + totalExpenseCount + totalTransferInCount + totalTransferOutCount,
