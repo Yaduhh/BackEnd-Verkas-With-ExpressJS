@@ -2178,7 +2178,7 @@ class CashierReport {
                 ? round2(o.settlement_amount)
                 : autoSettlement;
 
-            const dpResolved = resolveOrderPaymentMethod({
+            let dpResolved = resolveOrderPaymentMethod({
               rawPaymentMethodId: o.dp_payment_method_id,
               rawBankAccountId: o.bank_account_id,
               rawChannelText: o.dp_channel,
@@ -2187,7 +2187,26 @@ class CashierReport {
               context: section === 'offline_sales' ? 'general' : 'dp',
               allowKeywordFallback: false
             });
-            const settlementResolved = resolveOrderPaymentMethod({
+            if (section === 'dp_deposit' && !dpResolved.bank_account_id && (dpResolved.channel_name || o.dp_channel)) {
+              const directDpBank = resolveOrderPaymentMethod({
+                rawPaymentMethodId: null,
+                rawBankAccountId: o.bank_account_id,
+                rawChannelText: dpResolved.channel_name || o.dp_channel,
+                paymentMethods: branchOrderPmRows,
+                bankAccounts: branchBankRows,
+                context: 'dp',
+                allowKeywordFallback: true,
+                preferDirectBank: true
+              });
+              if (directDpBank.bank_account_id) {
+                dpResolved = {
+                  ...dpResolved,
+                  bank_account_id: directDpBank.bank_account_id,
+                  bank_account_name: directDpBank.bank_account_name
+                };
+              }
+            }
+            let settlementResolved = resolveOrderPaymentMethod({
               rawPaymentMethodId: o.settlement_payment_method_id,
               rawBankAccountId: o.settlement_bank_account_id,
               rawChannelText: o.settlement_channel,
@@ -2196,6 +2215,25 @@ class CashierReport {
               context: 'settlement',
               allowKeywordFallback: false
             });
+            if (section === 'dp_deposit' && !settlementResolved.bank_account_id && (settlementResolved.channel_name || o.settlement_channel)) {
+              const directSetBank = resolveOrderPaymentMethod({
+                rawPaymentMethodId: null,
+                rawBankAccountId: o.settlement_bank_account_id,
+                rawChannelText: settlementResolved.channel_name || o.settlement_channel,
+                paymentMethods: branchOrderPmRows,
+                bankAccounts: branchBankRows,
+                context: 'settlement',
+                allowKeywordFallback: true,
+                preferDirectBank: true
+              });
+              if (directSetBank.bank_account_id) {
+                settlementResolved = {
+                  ...settlementResolved,
+                  bank_account_id: directSetBank.bank_account_id,
+                  bank_account_name: directSetBank.bank_account_name
+                };
+              }
+            }
 
             return {
               id: o.id ? Number(o.id) : null,
@@ -3649,6 +3687,45 @@ class CashierReport {
                 allowKeywordFallback: false
               });
             }
+          }
+        }
+
+        if (section === 'dp_deposit' && !dpResolved.bank_account_id && (dpResolved.channel_name || raw.dp_channel)) {
+          const directDpBank = resolveOrderPaymentMethod({
+            rawPaymentMethodId: null,
+            rawBankAccountId: raw.bank_account_id,
+            rawChannelText: dpResolved.channel_name || raw.dp_channel,
+            paymentMethods: branchPaymentMethodRows,
+            bankAccounts: branchBankRows,
+            context: 'dp',
+            allowKeywordFallback: true,
+            preferDirectBank: true
+          });
+          if (directDpBank.bank_account_id) {
+            dpResolved = {
+              ...dpResolved,
+              bank_account_id: directDpBank.bank_account_id,
+              bank_account_name: directDpBank.bank_account_name
+            };
+          }
+        }
+        if (section === 'dp_deposit' && !settlementResolved.bank_account_id && (settlementResolved.channel_name || raw.settlement_channel)) {
+          const directSetBank = resolveOrderPaymentMethod({
+            rawPaymentMethodId: null,
+            rawBankAccountId: raw.settlement_bank_account_id,
+            rawChannelText: settlementResolved.channel_name || raw.settlement_channel,
+            paymentMethods: branchPaymentMethodRows,
+            bankAccounts: branchBankRows,
+            context: 'settlement',
+            allowKeywordFallback: true,
+            preferDirectBank: true
+          });
+          if (directSetBank.bank_account_id) {
+            settlementResolved = {
+              ...settlementResolved,
+              bank_account_id: directSetBank.bank_account_id,
+              bank_account_name: directSetBank.bank_account_name
+            };
           }
         }
 

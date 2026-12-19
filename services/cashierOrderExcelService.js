@@ -180,7 +180,8 @@ const TABLE_SPECS = {
       { key: 'settlement_amount', label: 'Sisa Pelunasan', aliases: ['sisa pelunasan', 'pelunasan'] },
       { key: 'ongkir_amount', label: 'Ongkir', aliases: ['nominal ongkir', 'ongkir'] },
       { key: 'total_amount', label: 'Total', aliases: ['total'] },
-      { key: 'dp_channel', label: 'Pembayaran Via', aliases: ['pembayaran via', 'cara bayar', 'via'] },
+      { key: 'dp_channel', label: 'Pembayaran DP Via', aliases: ['pembayaran dp via', 'pembayaran via', 'cara bayar', 'via'] },
+      { key: 'settlement_channel', label: 'Pembayaran Pelunasan Via', aliases: ['pembayaran pelunasan via', 'pembayaran pelunasan lewat', 'pelunasan via', 'pelunasan lewat'] },
       { key: 'pickup_date', label: 'Tgl Ambil Akhir', aliases: ['tgl ambil akhir', 'tanggal ambil akhir', 'tgl pengambilan akhir', 'tgl ambil'] },
       { key: 'notes', label: 'Keterangan Lain-Lain', aliases: ['keterangan lain-lain', 'keterangan lain', 'keterangan', 'catatan', 'notes'] }
     ],

@@ -3,24 +3,29 @@ const { ensurePettyCashLockColumn, normalizeLockBankFlag } = require('../utils/p
 
 // Opsi 1: Exclude payment methods configured with is_dp_settlement = 1 from transaction_income_details (already credited from dp_deposit on transfer date)
 const DP_METHOD_EXCLUDE_SQL = `COALESCE(pm_tid.is_dp_settlement, 0) = 0`;
-const DP_DEPOSIT_DATE_SQL = `COALESCE(cro.dp_transfer_date, cro.settlement_transfer_date, cdr.report_date)`;
-const CASHIER_REFUND_DATE_SQL = `COALESCE(crr.refund_date, cdr.report_date)`;
-const DP_DEPOSIT_RECEIVED_SQL = `
+const DP_DEPOSIT_TOTAL_SQL = `(CASE WHEN cro.total_amount > 0 THEN cro.total_amount ELSE cro.product_total_amount + COALESCE(cro.ongkir_amount, 0) END)`;
+const DP_DEPOSIT_DP_DATE_SQL = `COALESCE(cro.dp_transfer_date, cro.settlement_transfer_date, cdr.report_date)`;
+const DP_DEPOSIT_DP_BANK_SQL = `CASE WHEN cro.dp_amount > 0 THEN cro.bank_account_id ELSE COALESCE(cro.bank_account_id, cro.settlement_bank_account_id) END`;
+const DP_DEPOSIT_DP_AMOUNT_SQL = `
   CASE
-    WHEN cro.dp_amount > 0 AND cro.settlement_transfer_date IS NULL
-      THEN cro.dp_amount
-    WHEN cro.dp_amount > 0 AND cro.settlement_transfer_date IS NOT NULL
-      THEN CASE
-        WHEN COALESCE(cro.settlement_amount, 0) > 0
-          THEN LEAST(
-            CASE WHEN cro.total_amount > 0 THEN cro.total_amount ELSE cro.product_total_amount + COALESCE(cro.ongkir_amount, 0) END,
-            cro.dp_amount + cro.settlement_amount
-          )
-        ELSE (CASE WHEN cro.total_amount > 0 THEN cro.total_amount ELSE cro.product_total_amount + COALESCE(cro.ongkir_amount, 0) END)
-      END
-    ELSE (CASE WHEN cro.total_amount > 0 THEN cro.total_amount ELSE cro.product_total_amount + COALESCE(cro.ongkir_amount, 0) END)
+    WHEN cro.dp_amount > 0 THEN cro.dp_amount
+    ELSE ${DP_DEPOSIT_TOTAL_SQL}
   END
 `;
+const DP_DEPOSIT_SETTLEMENT_DATE_SQL = `cro.settlement_transfer_date`;
+const DP_DEPOSIT_SETTLEMENT_BANK_SQL = `COALESCE(cro.settlement_bank_account_id, cro.bank_account_id)`;
+const DP_DEPOSIT_SETTLEMENT_AMOUNT_SQL = `
+  CASE
+    WHEN cro.dp_amount > 0 AND cro.settlement_transfer_date IS NOT NULL THEN
+      CASE
+        WHEN COALESCE(cro.settlement_amount, 0) > 0
+          THEN GREATEST(0, LEAST(${DP_DEPOSIT_TOTAL_SQL} - cro.dp_amount, cro.settlement_amount))
+        ELSE GREATEST(0, ${DP_DEPOSIT_TOTAL_SQL} - cro.dp_amount)
+      END
+    ELSE 0
+  END
+`;
+const CASHIER_REFUND_DATE_SQL = `COALESCE(crr.refund_date, cdr.report_date)`;
 const DP_DEPOSIT_DEDUP_SQL = `
   (
     cro.external_source IS NULL
@@ -244,14 +249,26 @@ const BALANCE_SQL = `
           )
           +
           COALESCE(
-            (SELECT SUM(${DP_DEPOSIT_RECEIVED_SQL})
+            (SELECT SUM(CASE WHEN ${DP_DEPOSIT_DEDUP_SQL} THEN ${DP_DEPOSIT_DP_AMOUNT_SQL} ELSE 0 END)
              FROM cashier_report_orders cro
              JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
-             WHERE cro.bank_account_id = ba.id
+             WHERE ${DP_DEPOSIT_DP_BANK_SQL} = ba.id
                AND cro.order_section = 'dp_deposit'
                AND cdr.status != 'draft'
-               AND ${DP_DEPOSIT_DEDUP_SQL}
-               AND (ba.initial_balance_date IS NULL OR ${DP_DEPOSIT_DATE_SQL} >= ba.initial_balance_date)),
+               AND (ba.initial_balance_date IS NULL OR ${DP_DEPOSIT_DP_DATE_SQL} >= ba.initial_balance_date)),
+            0
+          )
+          +
+          COALESCE(
+            (SELECT SUM(CASE WHEN ${DP_DEPOSIT_DEDUP_SQL} THEN ${DP_DEPOSIT_SETTLEMENT_AMOUNT_SQL} ELSE 0 END)
+             FROM cashier_report_orders cro
+             JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+             WHERE ${DP_DEPOSIT_SETTLEMENT_BANK_SQL} = ba.id
+               AND cro.order_section = 'dp_deposit'
+               AND cdr.status != 'draft'
+               AND cro.dp_amount > 0
+               AND cro.settlement_transfer_date IS NOT NULL
+               AND (ba.initial_balance_date IS NULL OR ${DP_DEPOSIT_SETTLEMENT_DATE_SQL} >= ba.initial_balance_date)),
             0
           )
           +
@@ -842,7 +859,8 @@ class BankAccount {
     };
 
     const txDateFilter = buildDateFilter('DATE(t.transaction_date)');
-    const dpDateFilter = buildDateFilter(DP_DEPOSIT_DATE_SQL);
+    const dpDateFilter = buildDateFilter(DP_DEPOSIT_DP_DATE_SQL);
+    const dpSettlementDateFilter = buildDateFilter(DP_DEPOSIT_SETTLEMENT_DATE_SQL);
     const refundDateFilter = buildDateFilter(CASHIER_REFUND_DATE_SQL);
     const cdrDateFilter = buildDateFilter('cdr.report_date');
     const pctDateFilter = buildDateFilter('DATE(pct.transaction_date)');
@@ -885,22 +903,41 @@ class BankAccount {
     `;
     const incomeDetailsParams = [id, ...txDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
-    // 2b. DP / Deposit Outlet Receipts Summary
+    // 2b. DP / Deposit Outlet Receipts Summary (Event 1: DP / Deposit transfer)
     const dpDepositSummarySql = `
       SELECT
-        COALESCE(SUM(${DP_DEPOSIT_RECEIVED_SQL}), 0) as total,
+        COALESCE(SUM(${DP_DEPOSIT_DP_AMOUNT_SQL}), 0) as total,
         COUNT(cro.id) as count
       FROM cashier_report_orders cro
       JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
-      WHERE cro.bank_account_id = ?
+      WHERE ${DP_DEPOSIT_DP_BANK_SQL} = ?
         AND cro.order_section = 'dp_deposit'
         AND cdr.status != 'draft'
         AND ${DP_DEPOSIT_DEDUP_SQL}
-        AND (${DP_DEPOSIT_RECEIVED_SQL}) > 0
+        AND (${DP_DEPOSIT_DP_AMOUNT_SQL}) > 0
         ${dpDateFilter.sql}
         ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
     `;
     const dpDepositParams = [id, ...dpDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
+
+    // 2b-ii. DP / Deposit Outlet Settlement Summary (Event 2: Pelunasan transfer)
+    const dpDepositSettlementSummarySql = `
+      SELECT
+        COALESCE(SUM(${DP_DEPOSIT_SETTLEMENT_AMOUNT_SQL}), 0) as total,
+        COUNT(cro.id) as count
+      FROM cashier_report_orders cro
+      JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+      WHERE ${DP_DEPOSIT_SETTLEMENT_BANK_SQL} = ?
+        AND cro.order_section = 'dp_deposit'
+        AND cdr.status != 'draft'
+        AND cro.dp_amount > 0
+        AND cro.settlement_transfer_date IS NOT NULL
+        AND ${DP_DEPOSIT_DEDUP_SQL}
+        AND (${DP_DEPOSIT_SETTLEMENT_AMOUNT_SQL}) > 0
+        ${dpSettlementDateFilter.sql}
+        ${validFilterBranchId ? 'AND cdr.branch_id = ?' : ''}
+    `;
+    const dpDepositSettlementParams = [id, ...dpSettlementDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
     // 2c. Admin Pesanan Ongkir Bank Credits (hanya order tanpa pasangan DP deposit)
     const adminOngkirSummarySql = `
@@ -1043,6 +1080,7 @@ class BankAccount {
       [directIncome],
       [incomeDetails],
       [dpDeposits],
+      [dpDepositSettlements],
       [adminOngkirSummary],
       [expenses],
       [pettyCashExpenses],
@@ -1055,6 +1093,7 @@ class BankAccount {
       query(directIncomeSql, directIncomeParams),
       query(incomeDetailsSql, incomeDetailsParams),
       query(dpDepositSummarySql, dpDepositParams),
+      query(dpDepositSettlementSummarySql, dpDepositSettlementParams),
       query(adminOngkirSummarySql, adminOngkirParams),
       query(expensesSql, expensesParams),
       query(pettyCashExpensesSql, pettyCashExpParams),
@@ -1064,6 +1103,11 @@ class BankAccount {
       query(transfersOutSql, transfersOutParams),
       query(pettyCashTopupsOutSql, pettyCashTopupOutParams)
     ]);
+
+    const dpDepositsCombinedTotal =
+      Number(dpDeposits?.total || 0) + Number(dpDepositSettlements?.total || 0);
+    const dpDepositsCombinedCount =
+      Number(dpDeposits?.count || 0) + Number(dpDepositSettlements?.count || 0);
 
     const adminOngkirTotal =
       Number(adminOngkirSummary?.bca_total || 0) +
@@ -1077,7 +1121,7 @@ class BankAccount {
     const totalIncome =
       Number(directIncome?.total || 0) +
       Number(incomeDetails?.total || 0) +
-      Number(dpDeposits?.total || 0) +
+      dpDepositsCombinedTotal +
       adminOngkirTotal;
     const totalExpense =
       Number(expenses?.total || 0) +
@@ -1095,7 +1139,7 @@ class BankAccount {
     return {
       directIncome: { total: Number(directIncome?.total || 0), count: Number(directIncome?.count || 0) },
       incomeDetails: { total: Number(incomeDetails?.total || 0), count: Number(incomeDetails?.count || 0) },
-      dpDeposits: { total: Number(dpDeposits?.total || 0), count: Number(dpDeposits?.count || 0) },
+      dpDeposits: { total: dpDepositsCombinedTotal, count: dpDepositsCombinedCount },
       adminOngkirTotal,
       adminOngkirCount,
       totalIncome,
@@ -1309,8 +1353,8 @@ class BankAccount {
         cdr.id as reference_id,
         'dp_deposit' as source_type,
         'income' as mutation_type,
-        ${DP_DEPOSIT_RECEIVED_SQL} as amount,
-        DATE_FORMAT(${DP_DEPOSIT_DATE_SQL}, '%Y-%m-%d') as date,
+        ${DP_DEPOSIT_DP_AMOUNT_SQL} as amount,
+        DATE_FORMAT(${DP_DEPOSIT_DP_DATE_SQL}, '%Y-%m-%d') as date,
         DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date,
         cdr.created_at,
         CONCAT(COALESCE(pm.name, cro.dp_channel, 'DP / Deposit'), ' (Deposit Outlet)') as category_name,
@@ -1325,11 +1369,11 @@ class BankAccount {
       JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
       LEFT JOIN payment_methods pm ON cro.dp_payment_method_id = pm.id
       LEFT JOIN branches br ON cdr.branch_id = br.id
-      WHERE cro.bank_account_id = ?
+      WHERE ${DP_DEPOSIT_DP_BANK_SQL} = ?
         AND cro.order_section = 'dp_deposit'
         AND cdr.status != 'draft'
         AND ${DP_DEPOSIT_DEDUP_SQL}
-        AND (${DP_DEPOSIT_RECEIVED_SQL}) > 0
+        AND (${DP_DEPOSIT_DP_AMOUNT_SQL}) > 0
     `;
     const dpDepositMutParams = [id];
     if (validFilterBranchId) {
@@ -1337,12 +1381,57 @@ class BankAccount {
       dpDepositMutParams.push(validFilterBranchId);
     }
     if (startDate) {
-      dpDepositQuery += ` AND ${DP_DEPOSIT_DATE_SQL} >= ?`;
+      dpDepositQuery += ` AND ${DP_DEPOSIT_DP_DATE_SQL} >= ?`;
       dpDepositMutParams.push(startDate);
     }
     if (endDate) {
-      dpDepositQuery += ` AND ${DP_DEPOSIT_DATE_SQL} <= ?`;
+      dpDepositQuery += ` AND ${DP_DEPOSIT_DP_DATE_SQL} <= ?`;
       dpDepositMutParams.push(endDate);
+    }
+
+    let dpDepositSettlementQuery = `
+      SELECT
+        CONCAT('dp_dep_set_', cro.id) as unique_id,
+        cdr.id as reference_id,
+        'dp_deposit' as source_type,
+        'income' as mutation_type,
+        ${DP_DEPOSIT_SETTLEMENT_AMOUNT_SQL} as amount,
+        DATE_FORMAT(${DP_DEPOSIT_SETTLEMENT_DATE_SQL}, '%Y-%m-%d') as date,
+        DATE_FORMAT(cdr.report_date, '%Y-%m-%d') as report_date,
+        cdr.created_at,
+        CONCAT(COALESCE(pm_set.name, cro.settlement_channel, pm.name, cro.dp_channel, 'Pelunasan DP'), ' (Pelunasan Deposit)') as category_name,
+        CONCAT('Pelunasan DP ', COALESCE(cro.customer_name, '-'), CASE WHEN cro.planned_pickup_date IS NOT NULL THEN CONCAT(' (Ambil: ', DATE_FORMAT(cro.planned_pickup_date, '%d %b %Y'), ')') ELSE '' END) as description,
+        cdr.created_by_names as user_name,
+        NULL as lampiran,
+        NULL as from_account_name,
+        NULL as to_account_name,
+        cdr.branch_id,
+        br.name as branch_name
+      FROM cashier_report_orders cro
+      JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+      LEFT JOIN payment_methods pm ON cro.dp_payment_method_id = pm.id
+      LEFT JOIN payment_methods pm_set ON cro.settlement_payment_method_id = pm_set.id
+      LEFT JOIN branches br ON cdr.branch_id = br.id
+      WHERE ${DP_DEPOSIT_SETTLEMENT_BANK_SQL} = ?
+        AND cro.order_section = 'dp_deposit'
+        AND cdr.status != 'draft'
+        AND cro.dp_amount > 0
+        AND cro.settlement_transfer_date IS NOT NULL
+        AND ${DP_DEPOSIT_DEDUP_SQL}
+        AND (${DP_DEPOSIT_SETTLEMENT_AMOUNT_SQL}) > 0
+    `;
+    const dpDepositSettlementMutParams = [id];
+    if (validFilterBranchId) {
+      dpDepositSettlementQuery += ' AND cdr.branch_id = ?';
+      dpDepositSettlementMutParams.push(validFilterBranchId);
+    }
+    if (startDate) {
+      dpDepositSettlementQuery += ` AND ${DP_DEPOSIT_SETTLEMENT_DATE_SQL} >= ?`;
+      dpDepositSettlementMutParams.push(startDate);
+    }
+    if (endDate) {
+      dpDepositSettlementQuery += ` AND ${DP_DEPOSIT_SETTLEMENT_DATE_SQL} <= ?`;
+      dpDepositSettlementMutParams.push(endDate);
     }
 
     const adminOngkirBcaMutQuery = `
@@ -1714,7 +1803,7 @@ class BankAccount {
     // Per-branch net contribution breakdown (useful for shared accounts, including savings)
     let branchBreakdown = [];
     if (account.is_shared && Array.isArray(account.shared_branches) && account.shared_branches.length > 1) {
-      const [bIncDir, bIncDet, bDpDep, bAdminOngkir, bExp, bPcExp, bCashierRefund, bFtIn, bPcTopupIn, bFtOut, bPcTopupOut, bSavingsAlloc] = await Promise.all([
+      const [bIncDir, bIncDet, bDpDep, bDpDepSet, bAdminOngkir, bExp, bPcExp, bCashierRefund, bFtIn, bPcTopupIn, bFtOut, bPcTopupOut, bSavingsAlloc] = await Promise.all([
         query(
           `SELECT t.branch_id, COALESCE(SUM(CASE WHEN (t.is_debt_payment = 1 OR t.is_debt_payment = true) THEN COALESCE(t.paid_amount, 0) ELSE t.amount END), 0) as total
            FROM transactions t
@@ -1735,14 +1824,28 @@ class BankAccount {
           cutoffDate ? [id, cutoffDate] : [id]
         ),
         query(
-          `SELECT cdr.branch_id, COALESCE(SUM(${DP_DEPOSIT_RECEIVED_SQL}), 0) as total
+          `SELECT cdr.branch_id, COALESCE(SUM(${DP_DEPOSIT_DP_AMOUNT_SQL}), 0) as total
            FROM cashier_report_orders cro
            JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
-           WHERE cro.bank_account_id = ?
+           WHERE ${DP_DEPOSIT_DP_BANK_SQL} = ?
              AND cro.order_section = 'dp_deposit'
              AND cdr.status != 'draft'
              AND ${DP_DEPOSIT_DEDUP_SQL}
-           ${cutoffDate ? `AND ${DP_DEPOSIT_DATE_SQL} >= ?` : ''}
+           ${cutoffDate ? `AND ${DP_DEPOSIT_DP_DATE_SQL} >= ?` : ''}
+           GROUP BY cdr.branch_id`,
+          cutoffDate ? [id, cutoffDate] : [id]
+        ),
+        query(
+          `SELECT cdr.branch_id, COALESCE(SUM(${DP_DEPOSIT_SETTLEMENT_AMOUNT_SQL}), 0) as total
+           FROM cashier_report_orders cro
+           JOIN cashier_daily_reports cdr ON cro.report_id = cdr.id
+           WHERE ${DP_DEPOSIT_SETTLEMENT_BANK_SQL} = ?
+             AND cro.order_section = 'dp_deposit'
+             AND cdr.status != 'draft'
+             AND cro.dp_amount > 0
+             AND cro.settlement_transfer_date IS NOT NULL
+             AND ${DP_DEPOSIT_DEDUP_SQL}
+           ${cutoffDate ? `AND ${DP_DEPOSIT_SETTLEMENT_DATE_SQL} >= ?` : ''}
            GROUP BY cdr.branch_id`,
           cutoffDate ? [id, cutoffDate] : [id]
         ),
@@ -1860,6 +1963,7 @@ class BankAccount {
       const mIncDir = toMap(bIncDir);
       const mIncDet = toMap(bIncDet);
       const mDpDep = toMap(bDpDep);
+      const mDpDepSet = toMap(bDpDepSet);
       const mAdminOngkir = new Map(
         (bAdminOngkir || []).map((r) => [
           Number(r.branch_id),
@@ -1882,6 +1986,7 @@ class BankAccount {
           (mIncDir.get(bId) || 0) +
           (mIncDet.get(bId) || 0) +
           (mDpDep.get(bId) || 0) +
+          (mDpDepSet.get(bId) || 0) +
           (mAdminOngkir.get(bId) || 0);
         const exp = (mExp.get(bId) || 0) + (mPcExp.get(bId) || 0) + (mCashierRefund.get(bId) || 0);
         const trIn = (mFtIn.get(bId) || 0) + (mPcTopupIn.get(bId) || 0);
@@ -1907,6 +2012,7 @@ class BankAccount {
       txResults,
       tidResults,
       dpDepResults,
+      dpDepSetResults,
       adminOngkirBcaResults,
       adminOngkirBcaC1Results,
       adminOngkirMandiriResults,
@@ -1920,6 +2026,7 @@ class BankAccount {
       query(txQuery, txParams),
       query(tidQuery, tidParams),
       query(dpDepositQuery, dpDepositMutParams),
+      query(dpDepositSettlementQuery, dpDepositSettlementMutParams),
       query(adminOngkirBcaMutQuery, adminOngkirBcaMutParams),
       query(adminOngkirBcaC1MutQuery, adminOngkirBcaC1MutParams),
       query(adminOngkirMandiriMutQuery, adminOngkirMandiriMutParams),
@@ -1935,6 +2042,7 @@ class BankAccount {
       ...txResults,
       ...tidResults,
       ...dpDepResults,
+      ...dpDepSetResults,
       ...adminOngkirBcaResults,
       ...adminOngkirBcaC1Results,
       ...adminOngkirMandiriResults,
