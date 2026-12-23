@@ -352,7 +352,7 @@ function appendDailyBlock(ws, dailyData, branchName) {
     const cashierAmt = toNum(item.amount_cashier);
     const { mtd_amount: mtdAmt, prior_mtd_amount: priorAmt } = resolveChannelMtdInfo(item, mtdMap);
     const diff = round2(cashierAmt - appAmt);
-    const nameStr = String(item.channel_name || 'Lainnya');
+    const nameStr = String(item.payment_method_name || item.channel_name || 'Lainnya');
     const isSub = nameStr.startsWith('  ') || Boolean(item.parent_id);
     const isAdminHeader = nameStr.toLowerCase().includes('admin pesanan') && !isSub;
 

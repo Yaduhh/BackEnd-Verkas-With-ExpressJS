@@ -408,7 +408,7 @@ async function buildCashierReportImageBuffer({ dailyReport, branchName, datePara
       sumCashier += cashierAmt > 0 ? cashierAmt : appAmt;
 
       drawTableRow(
-        [omzNo++, String(item.channel_name || 'Lainnya'), rpCell(appAmt), rpCell(cashierAmt), rpCell(mtdAmt), rpCell(diff), item.notes || '-'],
+        [omzNo++, String(item.payment_method_name || item.channel_name || 'Lainnya'), rpCell(appAmt), rpCell(cashierAmt), rpCell(mtdAmt), rpCell(diff), item.notes || '-'],
         omzW,
         { aligns: ['center', 'left', 'right', 'right', 'right', 'right', 'left'], onPageBreak: drawOmzetHeader }
       );
@@ -443,7 +443,7 @@ async function buildCashierReportImageBuffer({ dailyReport, branchName, datePara
       const cCashier = toNum(child.amount_cashier);
       const cMtd = resolveChannelMtd(child, mtdMap);
       const cDiff = round2(cCashier - cApp);
-      const childName = String(child.channel_name || 'Sub-Metode').trim();
+      const childName = String(child.payment_method_name || child.channel_name || 'Sub-Metode').trim();
       drawTableRow(
         ['', `  • ${childName}`, rpCell(cApp), rpCell(cCashier), rpCell(cMtd), rpCell(cDiff), child.notes || '-'],
         omzW,

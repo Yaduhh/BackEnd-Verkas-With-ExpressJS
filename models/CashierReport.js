@@ -580,15 +580,16 @@ class CashierReport {
     const channelMtdRows = await query(
       `SELECT
          COALESCE(croi.payment_method_id, 0) as payment_method_id,
-         croi.channel_name,
+         COALESCE(pm.name, croi.channel_name) as channel_name,
          COALESCE(SUM(croi.amount_cashier), 0) as mtd_amount,
          COALESCE(SUM(CASE WHEN cdr.report_date < ? THEN (croi.amount_cashier) ELSE 0 END), 0) as prior_mtd_amount,
          COALESCE(SUM(croi.pb1_amount), 0) as mtd_pb1
        FROM cashier_report_omzet_items croi
        JOIN cashier_daily_reports cdr ON croi.report_id = cdr.id
+       LEFT JOIN payment_methods pm ON croi.payment_method_id = pm.id
        WHERE cdr.branch_id = ?
          AND cdr.report_date BETWEEN ? AND ?
-       GROUP BY COALESCE(croi.payment_method_id, 0), croi.channel_name`,
+       GROUP BY COALESCE(croi.payment_method_id, 0), COALESCE(pm.name, croi.channel_name)`,
       [dateStr, branchId, monthStart, dateStr]
     );
 
@@ -1132,7 +1133,7 @@ class CashierReport {
     };
 
     const omzetItems = await exec(
-      `SELECT croi.*, pm.name as payment_method_name, pm.parent_id as parent_id, pm.sort_order as pm_sort_order,
+      `SELECT croi.*, pm.name as payment_method_name, pm.is_active as pm_is_active, pm.parent_id as parent_id, pm.sort_order as pm_sort_order,
               COALESCE(ba.name, ba_def.name) as bank_account_name
        FROM cashier_report_omzet_items croi
        LEFT JOIN payment_methods pm ON croi.payment_method_id = pm.id
@@ -1370,6 +1371,10 @@ class CashierReport {
       report: numericHeader,
       omzet_items: omzetItems.map((i) => ({
         ...i,
+        channel_name: i.payment_method_name || i.channel_name,
+        payment_method_name: i.payment_method_name || i.channel_name,
+        payment_method_is_active:
+          i.pm_is_active !== null && i.pm_is_active !== undefined ? Boolean(i.pm_is_active) : true,
         amount_app: toNum(i.amount_app),
         amount_cashier: toNum(i.amount_cashier),
         pb1_amount: toNum(i.pb1_amount),
@@ -2297,7 +2302,7 @@ class CashierReport {
       const omzetItems = rawOmzetItems.map((item, idx) => {
         const pmId = item.payment_method_id ? parseInt(item.payment_method_id, 10) : null;
         const dbPm = pmId ? pmMap.get(pmId) : null;
-        const channelName = String(item.channel_name || dbPm?.name || '').trim();
+        const channelName = String(dbPm?.name || item.channel_name || '').trim();
         const lowerName = channelName.toLowerCase();
         const isAdminPesananRow = lowerName.includes('admin pesanan');
         const isTaxable = showPb1
