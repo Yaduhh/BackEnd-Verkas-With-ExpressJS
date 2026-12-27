@@ -762,6 +762,7 @@ const deletePettyCash = async (req, res, next) => {
 const createExpense = async (req, res, next) => {
   try {
     await ensurePettyCashLockColumn();
+    await ensurePettyCashSourceBalanceEffectColumn();
     const branchId = await resolveAuthorizedBranch(req, res);
     if (!branchId) return;
 
@@ -774,6 +775,12 @@ const createExpense = async (req, res, next) => {
         ? JSON.stringify(req.body.lampiran)
         : String(req.body.lampiran)
       : null;
+    const sourceBalanceEffect = normalizeSourceBalanceEffect(
+      req.body?.source_balance_effect,
+      req.body?.affect_source_balance,
+      'subtract'
+    );
+    const affectSourceBalance = sourceBalanceEffect === 'none' ? 0 : 1;
 
     if (!amount || isNaN(amount) || amount <= 0) {
       return res.status(400).json({ success: false, message: 'Nominal pengeluaran harus lebih dari 0' });
@@ -794,9 +801,20 @@ const createExpense = async (req, res, next) => {
     const bankAccountId = expBank.bankAccountId;
 
     const result = await query(
-      `INSERT INTO petty_cash_transactions (petty_cash_id, branch_id, type, amount, description, transaction_date, lampiran, bank_account_id, created_by)
-       VALUES (?, ?, 'expense', ?, ?, ?, ?, ?, ?)`,
-      [pettyCashId, branchId, amount, description, transactionDate, lampiran, bankAccountId, req.userId || null]
+      `INSERT INTO petty_cash_transactions (petty_cash_id, branch_id, type, amount, description, transaction_date, lampiran, bank_account_id, affect_source_balance, source_balance_effect, created_by)
+       VALUES (?, ?, 'expense', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        pettyCashId,
+        branchId,
+        amount,
+        description,
+        transactionDate,
+        lampiran,
+        bankAccountId,
+        affectSourceBalance,
+        sourceBalanceEffect,
+        req.userId || null
+      ]
     );
 
     const [created] = await query(
@@ -807,12 +825,20 @@ const createExpense = async (req, res, next) => {
       [result.insertId]
     );
 
+    const createdEffect = normalizeSourceBalanceEffect(
+      created.source_balance_effect,
+      created.affect_source_balance,
+      'subtract'
+    );
+
     res.status(201).json({
       success: true,
       message: 'Pengeluaran Kas Penampung berhasil dicatat',
       data: {
         ...created,
-        amount: parseFloat(created.amount) || 0
+        amount: parseFloat(created.amount) || 0,
+        source_balance_effect: createdEffect,
+        affect_source_balance: createdEffect !== 'none'
       }
     });
   } catch (error) {
@@ -827,6 +853,7 @@ const createExpense = async (req, res, next) => {
 const updateExpense = async (req, res, next) => {
   try {
     await ensurePettyCashLockColumn();
+    await ensurePettyCashSourceBalanceEffectColumn();
     const branchId = await resolveAuthorizedBranch(req, res);
     if (!branchId) return;
 
@@ -865,6 +892,18 @@ const updateExpense = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Nominal pengeluaran harus lebih dari 0' });
     }
 
+    const existingEffect = normalizeSourceBalanceEffect(
+      rows[0].source_balance_effect,
+      rows[0].affect_source_balance,
+      'subtract'
+    );
+    const hasEffectUpdate =
+      req.body?.source_balance_effect !== undefined || req.body?.affect_source_balance !== undefined;
+    const nextSourceBalanceEffect = hasEffectUpdate
+      ? normalizeSourceBalanceEffect(req.body?.source_balance_effect, req.body?.affect_source_balance, existingEffect)
+      : existingEffect;
+    const nextAffectSourceBalance = nextSourceBalanceEffect === 'none' ? 0 : 1;
+
     const expBank = await resolveExpenseBankAccount(req.body?.bank_account_id, branchId, pockets[0]);
     if (expBank.error) {
       return res.status(400).json({ success: false, message: expBank.error });
@@ -875,7 +914,7 @@ const updateExpense = async (req, res, next) => {
 
     await query(
       `UPDATE petty_cash_transactions
-       SET amount = ?, description = ?, transaction_date = ?, lampiran = ?, bank_account_id = ?
+       SET amount = ?, description = ?, transaction_date = ?, lampiran = ?, bank_account_id = ?, affect_source_balance = ?, source_balance_effect = ?
        WHERE id = ? AND petty_cash_id = ? AND branch_id = ?`,
       [
         amount,
@@ -883,6 +922,8 @@ const updateExpense = async (req, res, next) => {
         transactionDate || rows[0].transaction_date,
         lampiran !== undefined ? lampiran : rows[0].lampiran,
         nextBankAccountId,
+        nextAffectSourceBalance,
+        nextSourceBalanceEffect,
         txId,
         pettyCashId,
         branchId
@@ -896,10 +937,20 @@ const updateExpense = async (req, res, next) => {
        WHERE pct.id = ?`,
       [txId]
     );
+    const updatedEffect = normalizeSourceBalanceEffect(
+      updated.source_balance_effect,
+      updated.affect_source_balance,
+      'subtract'
+    );
     res.json({
       success: true,
       message: 'Pengeluaran Kas Penampung berhasil diperbarui',
-      data: { ...updated, amount: parseFloat(updated.amount) || 0 }
+      data: {
+        ...updated,
+        amount: parseFloat(updated.amount) || 0,
+        source_balance_effect: updatedEffect,
+        affect_source_balance: updatedEffect !== 'none'
+      }
     });
   } catch (error) {
     next(error);

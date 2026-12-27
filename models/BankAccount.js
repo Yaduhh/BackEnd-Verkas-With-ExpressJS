@@ -331,6 +331,20 @@ const BALANCE_SQL = `
              JOIN petty_cashes pc ON pct.petty_cash_id = pc.id
              WHERE pct.bank_account_id = ba.id
                AND pct.type = 'expense'
+               AND pct.source_balance_effect = 'subtract'
+               AND pct.status_deleted = 0
+               AND pc.status_deleted = 0
+               AND (ba.initial_balance_date IS NULL OR DATE(pct.transaction_date) >= ba.initial_balance_date)),
+            0
+          )
+          +
+          COALESCE(
+            (SELECT SUM(pct.amount)
+             FROM petty_cash_transactions pct
+             JOIN petty_cashes pc ON pct.petty_cash_id = pc.id
+             WHERE pct.bank_account_id = ba.id
+               AND pct.type = 'expense'
+               AND pct.source_balance_effect = 'add'
                AND pct.status_deleted = 0
                AND pc.status_deleted = 0
                AND (ba.initial_balance_date IS NULL OR DATE(pct.transaction_date) >= ba.initial_balance_date)),
@@ -990,6 +1004,7 @@ class BankAccount {
       JOIN petty_cashes pc ON pct.petty_cash_id = pc.id
       WHERE pct.bank_account_id = ?
         AND pct.type = 'expense'
+        AND pct.source_balance_effect = 'subtract'
         AND pct.status_deleted = 0
         AND pc.status_deleted = 0
         ${pctDateFilter.sql}
@@ -1031,21 +1046,26 @@ class BankAccount {
         COUNT(pct.id) as count
       FROM petty_cash_transactions pct
       JOIN petty_cashes pc ON pct.petty_cash_id = pc.id
-      WHERE pct.type = 'topup'
-        AND pct.status_deleted = 0
+      WHERE pct.status_deleted = 0
         AND pc.status_deleted = 0
         AND (
-          pc.bank_account_id = ?
+          (pct.type = 'topup' AND pc.bank_account_id = ?)
           OR (
-            pct.bank_account_id = ?
+            pct.type = 'topup'
+            AND pct.bank_account_id = ?
             AND pct.source_balance_effect = 'add'
             AND (pc.bank_account_id IS NULL OR pc.bank_account_id != ?)
+          )
+          OR (
+            pct.type = 'expense'
+            AND pct.bank_account_id = ?
+            AND pct.source_balance_effect = 'add'
           )
         )
         ${pctDateFilter.sql}
         ${validFilterBranchId ? 'AND pct.branch_id = ?' : ''}
     `;
-    const pettyCashTopupParams = [id, id, id, ...pctDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
+    const pettyCashTopupParams = [id, id, id, id, ...pctDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
     // 5. Fund Transfers & Petty Cash Top-Ups Outgoing Summary
     const transfersOutSql = `
@@ -1652,6 +1672,7 @@ class BankAccount {
       LEFT JOIN branches br ON pct.branch_id = br.id
       WHERE pct.bank_account_id = ?
         AND pct.type = 'expense'
+        AND pct.source_balance_effect = 'subtract'
         AND pct.status_deleted = 0
         AND pc.status_deleted = 0
     `;
@@ -1765,7 +1786,10 @@ class BankAccount {
         pct.amount as amount,
         DATE_FORMAT(pct.transaction_date, '%Y-%m-%d') as date,
         pct.created_at,
-        CONCAT('Pemasukan Kas Penampung: ', COALESCE(pc.name, '-')) as category_name,
+        CONCAT(
+          CASE WHEN pct.type = 'expense' THEN 'Pengeluaran Kas Penampung: ' ELSE 'Pemasukan Kas Penampung: ' END,
+          COALESCE(pc.name, '-')
+        ) as category_name,
         COALESCE(pct.description, t.note) as description,
         COALESCE(u.name, u.email) as user_name,
         COALESCE(pct.lampiran, t.lampiran) as lampiran,
@@ -1780,9 +1804,11 @@ class BankAccount {
       LEFT JOIN users u ON pct.created_by = u.id
       LEFT JOIN branches br ON pct.branch_id = br.id
       WHERE pct.bank_account_id = ?
-        AND pct.type = 'topup'
         AND pct.source_balance_effect = 'add'
-        AND (pc.bank_account_id IS NULL OR pc.bank_account_id != ?)
+        AND (
+          (pct.type = 'topup' AND (pc.bank_account_id IS NULL OR pc.bank_account_id != ?))
+          OR pct.type = 'expense'
+        )
         AND pct.status_deleted = 0
         AND pc.status_deleted = 0
     `;
@@ -1878,7 +1904,7 @@ class BankAccount {
           `SELECT pct.branch_id, COALESCE(SUM(pct.amount), 0) as total
            FROM petty_cash_transactions pct
            JOIN petty_cashes pc ON pct.petty_cash_id = pc.id
-           WHERE pct.bank_account_id = ? AND pct.type = 'expense' AND pct.status_deleted = 0 AND pc.status_deleted = 0
+           WHERE pct.bank_account_id = ? AND pct.type = 'expense' AND pct.source_balance_effect = 'subtract' AND pct.status_deleted = 0 AND pc.status_deleted = 0
            ${cutoffDate ? 'AND DATE(pct.transaction_date) >= ?' : ''}
            GROUP BY pct.branch_id`,
           cutoffDate ? [id, cutoffDate] : [id]
@@ -1907,20 +1933,25 @@ class BankAccount {
           `SELECT pct.branch_id, COALESCE(SUM(pct.amount), 0) as total
            FROM petty_cash_transactions pct
            JOIN petty_cashes pc ON pct.petty_cash_id = pc.id
-           WHERE pct.type = 'topup'
-             AND pct.status_deleted = 0
+           WHERE pct.status_deleted = 0
              AND pc.status_deleted = 0
              AND (
-               pc.bank_account_id = ?
+               (pct.type = 'topup' AND pc.bank_account_id = ?)
                OR (
-                 pct.bank_account_id = ?
+                 pct.type = 'topup'
+                 AND pct.bank_account_id = ?
                  AND pct.source_balance_effect = 'add'
                  AND (pc.bank_account_id IS NULL OR pc.bank_account_id != ?)
+               )
+               OR (
+                 pct.type = 'expense'
+                 AND pct.bank_account_id = ?
+                 AND pct.source_balance_effect = 'add'
                )
              )
            ${cutoffDate ? 'AND DATE(pct.transaction_date) >= ?' : ''}
            GROUP BY pct.branch_id`,
-          cutoffDate ? [id, id, id, cutoffDate] : [id, id, id]
+          cutoffDate ? [id, id, id, id, cutoffDate] : [id, id, id, id]
         ),
         query(
           `SELECT ft.branch_id, COALESCE(SUM(ft.amount), 0) as total
