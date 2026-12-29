@@ -269,6 +269,7 @@ const exportSavingsPdf = async (req, res, next) => {
         const month = parseInt(source.month) || new Date().getMonth() + 1;
         const year = parseInt(source.year) || new Date().getFullYear();
         const workingDays = parseInt(source.workingDays) || 30;
+        const includePb1 = source.includePb1 === true || source.includePb1 === 'true' || source.includePb1 === 1 || source.includePb1 === '1';
         let categoryIds = source.categoryIds;
 
         if (typeof categoryIds === 'string') {
@@ -288,19 +289,20 @@ const exportSavingsPdf = async (req, res, next) => {
         }
 
         // Get categories to export
+        const hasExplicitCategoryIds = Array.isArray(categoryIds);
         let targetCategories = [];
-        if (Array.isArray(categoryIds) && categoryIds.length > 0) {
+        if (hasExplicitCategoryIds && categoryIds.length > 0) {
             for (const catId of categoryIds) {
                 const cat = await Category.findById(catId);
                 if (cat) targetCategories.push(cat);
             }
-        } else {
+        } else if (!hasExplicitCategoryIds && !includePb1) {
             // Default to all subcategories (parent_id IS NOT NULL) in this branch
             const allCats = await Category.findAll({ branchId: parseInt(branchId) });
             targetCategories = allCats.filter(c => c.parent_id !== null && c.parent_id !== undefined);
         }
 
-        if (targetCategories.length === 0) {
+        if (targetCategories.length === 0 && !includePb1) {
             return res.status(400).json({ success: false, message: 'Tidak ada kategori simpanan yang dipilih' });
         }
 
@@ -310,6 +312,70 @@ const exportSavingsPdf = async (req, res, next) => {
         const selectedMonthDate = new Date(year, month - 1, 1);
 
         const categoriesData = [];
+
+        if (includePb1) {
+            const parsedBranchId = parseInt(branchId);
+            const prevMonthEndDateObj = new Date(year, month - 1, 0);
+            const prevEndDate = `${prevMonthEndDateObj.getFullYear()}-${String(prevMonthEndDateObj.getMonth() + 1).padStart(2, '0')}-${String(prevMonthEndDateObj.getDate()).padStart(2, '0')}`;
+
+            const [beforePb1Summary, monthPb1Summary, pb1PaymentTxs] = await Promise.all([
+                Transaction.getSummary({
+                    branchId: parsedBranchId,
+                    startDate: '2000-01-01',
+                    endDate: prevEndDate
+                }),
+                Transaction.getSummary({
+                    branchId: parsedBranchId,
+                    startDate,
+                    endDate
+                }),
+                Transaction.findAll({
+                    branchId: parsedBranchId,
+                    type: 'expense',
+                    isPb1Payment: true,
+                    startDate,
+                    endDate,
+                    sort: 'terlama',
+                    limit: 50000
+                })
+            ]);
+
+            const saldoAwal = Number(beforePb1Summary?.saldo_pb1 || 0);
+            const penambahan = Number(monthPb1Summary?.total_pb1 || 0);
+
+            const sortedPb1Payments = [...pb1PaymentTxs].sort((a, b) => {
+                const dateA = new Date(a.transaction_date).getTime();
+                const dateB = new Date(b.transaction_date).getTime();
+                if (dateA !== dateB) return dateA - dateB;
+                return a.id - b.id;
+            });
+
+            const expensesList = sortedPb1Payments.map(t => {
+                const rawDate = String(t.transaction_date || '');
+                const day = /^\d{4}-\d{2}-\d{2}/.test(rawDate)
+                    ? rawDate.slice(8, 10)
+                    : String(new Date(t.transaction_date).getDate()).padStart(2, '0');
+                const cleanNote = (t.note || 'Setoran Pajak PB1').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+                return {
+                    day,
+                    note: cleanNote,
+                    amount: Math.abs(Number(t.amount))
+                };
+            });
+
+            const totalPengeluaran = expensesList.reduce((sum, e) => sum + e.amount, 0);
+            const saldoAkhir = saldoAwal + penambahan - totalPengeluaran;
+
+            categoriesData.push({
+                id: 'pb1',
+                name: 'PB1',
+                saldoAwal,
+                penambahan,
+                expenses: expensesList,
+                totalPengeluaran,
+                saldoAkhir
+            });
+        }
 
         for (const cat of targetCategories) {
             // Get all history for this category in this branch
