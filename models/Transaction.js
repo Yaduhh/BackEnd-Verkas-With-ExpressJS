@@ -2506,6 +2506,136 @@ class Transaction {
     return buildLegacyResponse(legacyRow);
   }
 
+  // Lightweight single-pass PB1 summary (returns cumulative, before, period, and periodEnd balances)
+  static async getPb1Summary({ branchId, startDate, endDate } = {}) {
+    const validBranchId = parseInt(branchId, 10);
+    if (isNaN(validBranchId) || validBranchId <= 0) {
+      throw new Error(`Invalid Branch ID: ${branchId}`);
+    }
+
+    const startDateOnly = startDate
+      ? String(startDate).trim().split(' ')[0].split('T')[0]
+      : '2000-01-01';
+    const endDateOnly = endDate
+      ? String(endDate).trim().split(' ')[0].split('T')[0]
+      : '2099-12-31';
+
+    const pb1Expr = getTransactionPb1SubquerySql('t', 'tsc_agg');
+    const incomeTscScopeWhere = `t_sub.branch_id = ? AND t_sub.type = 'income' AND t_sub.status_deleted = false AND (t_sub.is_draft = false OR t_sub.is_draft IS NULL) AND t_sub.is_umum = true`;
+
+    const [expenseCatsRows, paidRows, incomeRows] = await Promise.all([
+      query(
+        `SELECT DISTINCT category_id
+         FROM transactions
+         WHERE branch_id = ?
+           AND type = 'expense'
+           AND status_deleted = false
+           AND (is_draft = false OR is_draft IS NULL)
+           AND category_id IS NOT NULL`,
+        [validBranchId]
+      ),
+      query(
+        `SELECT
+           COALESCE(SUM(t.amount), 0) AS cum_paid,
+           COALESCE(SUM(CASE WHEN t.transaction_date <= ? THEN t.amount ELSE 0 END), 0) AS end_paid,
+           COALESCE(SUM(CASE WHEN t.transaction_date < ? THEN t.amount ELSE 0 END), 0) AS before_paid,
+           COALESCE(SUM(CASE WHEN t.transaction_date >= ? AND t.transaction_date <= ? THEN t.amount ELSE 0 END), 0) AS period_paid
+         FROM transactions t
+         WHERE t.branch_id = ?
+           AND t.type = 'expense'
+           AND t.is_pb1_payment = true
+           AND t.status_deleted = false
+           AND (t.is_draft = false OR t.is_draft IS NULL)`,
+        [endDateOnly, startDateOnly, startDateOnly, endDateOnly, validBranchId]
+      ),
+      query(
+        `SELECT
+           COALESCE(c.name, 'Lain-lain') AS category_name,
+           t.category_id,
+           t.is_debt_payment,
+           t.is_umum,
+           SUM(CASE WHEN t.is_umum = true THEN ${pb1Expr} ELSE COALESCE(t.pb1, 0) END) AS cum_pb1,
+           SUM(CASE WHEN t.transaction_date <= ? THEN (CASE WHEN t.is_umum = true THEN ${pb1Expr} ELSE COALESCE(t.pb1, 0) END) ELSE 0 END) AS end_pb1,
+           SUM(CASE WHEN t.transaction_date < ? THEN (CASE WHEN t.is_umum = true THEN ${pb1Expr} ELSE COALESCE(t.pb1, 0) END) ELSE 0 END) AS before_pb1,
+           SUM(CASE WHEN t.transaction_date >= ? AND t.transaction_date <= ? THEN (CASE WHEN t.is_umum = true THEN ${pb1Expr} ELSE COALESCE(t.pb1, 0) END) ELSE 0 END) AS period_pb1
+         FROM transactions t
+         LEFT JOIN categories c ON t.category_id = c.id
+         ${getTscAggJoinSql('tsc_agg', incomeTscScopeWhere, 't')}
+         WHERE t.branch_id = ?
+           AND t.type = 'income'
+           AND t.status_deleted = false
+           AND (t.is_draft = false OR t.is_draft IS NULL)
+           AND (t.is_umum = false OR (c.name NOT LIKE '%Kas Simpanan%' OR c.name IS NULL))
+         GROUP BY category_name, t.category_id, t.is_debt_payment, t.is_umum`,
+        [
+          endDateOnly,
+          startDateOnly,
+          startDateOnly,
+          endDateOnly,
+          ...getTscAggParams([validBranchId]),
+          validBranchId
+        ]
+      )
+    ]);
+
+    const expenseCategoryIds = new Set(expenseCatsRows.map((r) => r.category_id));
+    let cumPb1 = 0;
+    let endPb1 = 0;
+    let beforePb1 = 0;
+    let periodPb1 = 0;
+
+    incomeRows.forEach((item) => {
+      const isUmum = item.is_umum === 1 || item.is_umum === true;
+      let include = true;
+      if (isUmum) {
+        const nameUpper = String(item.category_name || '').toUpperCase();
+        const isOmzet = nameUpper.includes('OMZET') || nameUpper.includes('OMSET');
+        const hasExpense =
+          item.category_id !== null &&
+          item.category_id !== undefined &&
+          expenseCategoryIds.has(item.category_id);
+        if (!isOmzet) {
+          include = (!item.is_debt_payment || item.is_debt_payment == 0) && !hasExpense;
+        }
+      }
+      if (!include) return;
+
+      cumPb1 += parseFloat(item.cum_pb1 || 0);
+      endPb1 += parseFloat(item.end_pb1 || 0);
+      beforePb1 += parseFloat(item.before_pb1 || 0);
+      periodPb1 += parseFloat(item.period_pb1 || 0);
+    });
+
+    const paid = paidRows[0] || {};
+    const cumPaid = parseFloat(paid.cum_paid || 0);
+    const endPaid = parseFloat(paid.end_paid || 0);
+    const beforePaid = parseFloat(paid.before_paid || 0);
+    const periodPaid = parseFloat(paid.period_paid || 0);
+
+    return {
+      cumulative: {
+        total_pb1: cumPb1,
+        total_pb1_paid: cumPaid,
+        saldo_pb1: cumPb1 - cumPaid
+      },
+      before: {
+        total_pb1: beforePb1,
+        total_pb1_paid: beforePaid,
+        saldo_pb1: beforePb1 - beforePaid
+      },
+      period: {
+        total_pb1: periodPb1,
+        total_pb1_paid: periodPaid,
+        saldo_pb1: periodPb1 - periodPaid
+      },
+      periodEnd: {
+        total_pb1: endPb1,
+        total_pb1_paid: endPaid,
+        saldo_pb1: endPb1 - endPaid
+      }
+    };
+  }
+
   // Get aggregated balance and transaction count per Kas Simpanan subcategory in a single query
   static async getSavingsSummary({ branchId, startDate, endDate } = {}) {
     const validBranchId = parseInt(branchId);

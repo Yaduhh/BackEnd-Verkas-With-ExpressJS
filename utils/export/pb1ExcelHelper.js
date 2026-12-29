@@ -492,15 +492,14 @@ function buildPb1Workbook({
   });
 
   wsDetail.columns = [
-    { width: 6 },  // No
-    { width: 12 }, // Tanggal
+    { width: 7 },  // No
+    { width: 14 }, // Tanggal
     { width: 20 }, // Kategori
-    { width: 15 }, // Jenis
-    { width: 42 }, // Keterangan
-    { width: 22 }, // Rekening
-    { width: 17 }, // Nilai Bruto
-    { width: 17 }, // Masuk (PB1)
-    { width: 17 }, // Keluar (Setor)
+    { width: 16 }, // Jenis
+    { width: 44 }, // Keterangan
+    { width: 18 }, // Oz Kotor
+    { width: 17 }, // PB1 Masuk
+    { width: 17 }, // Setoran PB1
     { width: 18 }, // Saldo
     { width: 16 }  // User
   ];
@@ -537,8 +536,7 @@ function buildPb1Workbook({
     'Kategori',
     'Jenis',
     'Keterangan',
-    'Rekening',
-    'Nilai Bruto',
+    'Oz Kotor',
     'PB1 Masuk',
     'Setoran PB1',
     'Saldo',
@@ -551,10 +549,10 @@ function buildPb1Workbook({
     cell.font = { name: FONT_NAME, size: 10, bold: true, color: { argb: BLACK } };
     cell.alignment = {
       vertical: 'middle',
-      horizontal: i <= 1 || i === 3 ? 'center' : i >= 6 && i <= 9 ? 'right' : 'left'
+      horizontal: i <= 1 || i === 3 ? 'center' : i >= 5 && i <= 8 ? 'right' : 'left'
     };
   });
-  styleRow(headerRow, 1, 11, { border: HEADER_BORDER, fill: HEADER_FILL });
+  styleRow(headerRow, 1, 10, { border: HEADER_BORDER, fill: HEADER_FILL });
   headerRow.height = 24;
 
   let dr = 7;
@@ -568,18 +566,17 @@ function buildPb1Workbook({
   openRow.getCell(3).value = '';
   openRow.getCell(4).value = '';
   openRow.getCell(5).value = prevEndDateLabel ? `Saldo Awal s/d ${prevEndDateLabel}` : 'Saldo Awal';
-  openRow.getCell(6).value = '';
+  openRow.getCell(6).value = null;
   openRow.getCell(7).value = null;
   openRow.getCell(8).value = null;
-  openRow.getCell(9).value = null;
-  openRow.getCell(10).value = effectiveOpening;
-  openRow.getCell(10).numFmt = ACCOUNTING_FMT;
-  openRow.getCell(10).alignment = { vertical: 'middle', horizontal: 'right' };
-  openRow.getCell(11).value = '';
-  for (let c = 1; c <= 11; c++) {
-    openRow.getCell(c).font = { name: FONT_NAME, size: 10, bold: c === 5 || c === 10, color: { argb: BLACK } };
+  openRow.getCell(9).value = effectiveOpening;
+  openRow.getCell(9).numFmt = ACCOUNTING_FMT;
+  openRow.getCell(9).alignment = { vertical: 'middle', horizontal: 'right' };
+  openRow.getCell(10).value = '';
+  for (let c = 1; c <= 10; c++) {
+    openRow.getCell(c).font = { name: FONT_NAME, size: 10, bold: c === 5 || c === 9, color: { argb: BLACK } };
   }
-  styleRow(openRow, 1, 11, { fill: TOTAL_FILL });
+  styleRow(openRow, 1, 10, { fill: TOTAL_FILL });
   openRow.height = 19;
   const openDetailRowIdx = dr;
   dr++;
@@ -590,12 +587,12 @@ function buildPb1Workbook({
   let totalOut = 0;
 
   if (pb1Rows.length === 0) {
-    wsDetail.mergeCells(dr, 1, dr, 11);
+    wsDetail.mergeCells(dr, 1, dr, 10);
     const ec = wsDetail.getCell(dr, 1);
     ec.value = 'Tidak ada transaksi PB1 pada periode ini.';
     ec.font = { name: FONT_NAME, size: 10, italic: true, color: { argb: MUTED } };
     ec.alignment = { vertical: 'middle', horizontal: 'center' };
-    styleRow(wsDetail.getRow(dr), 1, 11);
+    styleRow(wsDetail.getRow(dr), 1, 10);
     wsDetail.getRow(dr).height = 24;
     dr++;
   } else {
@@ -621,36 +618,33 @@ function buildPb1Workbook({
       row.getCell(5).value = item.note;
       row.getCell(5).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
 
-      row.getCell(6).value = item.bankAccount;
-      row.getCell(6).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
-
       if (item.grossAmount !== null) {
-        row.getCell(7).value = item.grossAmount;
-        row.getCell(7).numFmt = ACCOUNTING_FMT;
+        row.getCell(6).value = item.grossAmount;
+        row.getCell(6).numFmt = ACCOUNTING_FMT;
       } else {
-        row.getCell(7).value = null;
+        row.getCell(6).value = null;
       }
+      row.getCell(6).alignment = { vertical: 'middle', horizontal: 'right' };
+
+      row.getCell(7).value = item.pb1In > 0 ? item.pb1In : null;
+      row.getCell(7).numFmt = ACCOUNTING_FMT;
       row.getCell(7).alignment = { vertical: 'middle', horizontal: 'right' };
 
-      row.getCell(8).value = item.pb1In > 0 ? item.pb1In : null;
+      row.getCell(8).value = item.pb1Out > 0 ? item.pb1Out : null;
       row.getCell(8).numFmt = ACCOUNTING_FMT;
       row.getCell(8).alignment = { vertical: 'middle', horizontal: 'right' };
 
-      row.getCell(9).value = item.pb1Out > 0 ? item.pb1Out : null;
+      row.getCell(9).value = { formula: `I${dr - 1}+N(G${dr})-N(H${dr})`, result: runSaldo };
       row.getCell(9).numFmt = ACCOUNTING_FMT;
       row.getCell(9).alignment = { vertical: 'middle', horizontal: 'right' };
 
-      row.getCell(10).value = { formula: `J${dr - 1}+N(H${dr})-N(I${dr})`, result: runSaldo };
-      row.getCell(10).numFmt = ACCOUNTING_FMT;
-      row.getCell(10).alignment = { vertical: 'middle', horizontal: 'right' };
+      row.getCell(10).value = item.userName;
+      row.getCell(10).alignment = { vertical: 'middle', horizontal: 'left' };
 
-      row.getCell(11).value = item.userName;
-      row.getCell(11).alignment = { vertical: 'middle', horizontal: 'left' };
-
-      for (let c = 1; c <= 11; c++) {
+      for (let c = 1; c <= 10; c++) {
         row.getCell(c).font = { name: FONT_NAME, size: 10, color: { argb: BLACK } };
       }
-      styleRow(row, 1, 11);
+      styleRow(row, 1, 10);
       row.height = item.note.length > 48 ? 28 : 19;
       dr++;
     });
@@ -660,29 +654,29 @@ function buildPb1Workbook({
 
   // Total Footer Row
   const totDetailRow = wsDetail.getRow(dr);
-  wsDetail.mergeCells(dr, 1, dr, 7);
+  wsDetail.mergeCells(dr, 1, dr, 6);
   totDetailRow.getCell(1).value = 'TOTAL';
   totDetailRow.getCell(1).alignment = { vertical: 'middle', horizontal: 'right' };
-  totDetailRow.getCell(8).value = pb1Rows.length > 0 ? { formula: `SUM(H${firstTxRow}:H${lastTxRow})`, result: totalIn } : 0;
+  totDetailRow.getCell(7).value = pb1Rows.length > 0 ? { formula: `SUM(G${firstTxRow}:G${lastTxRow})`, result: totalIn } : 0;
+  totDetailRow.getCell(7).numFmt = ACCOUNTING_FMT;
+  totDetailRow.getCell(7).alignment = { vertical: 'middle', horizontal: 'right' };
+  totDetailRow.getCell(8).value = pb1Rows.length > 0 ? { formula: `SUM(H${firstTxRow}:H${lastTxRow})`, result: totalOut } : 0;
   totDetailRow.getCell(8).numFmt = ACCOUNTING_FMT;
   totDetailRow.getCell(8).alignment = { vertical: 'middle', horizontal: 'right' };
-  totDetailRow.getCell(9).value = pb1Rows.length > 0 ? { formula: `SUM(I${firstTxRow}:I${lastTxRow})`, result: totalOut } : 0;
+  totDetailRow.getCell(9).value = { formula: `I${openDetailRowIdx}+G${dr}-H${dr}`, result: runSaldo };
   totDetailRow.getCell(9).numFmt = ACCOUNTING_FMT;
   totDetailRow.getCell(9).alignment = { vertical: 'middle', horizontal: 'right' };
-  totDetailRow.getCell(10).value = { formula: `J${openDetailRowIdx}+H${dr}-I${dr}`, result: runSaldo };
-  totDetailRow.getCell(10).numFmt = ACCOUNTING_FMT;
-  totDetailRow.getCell(10).alignment = { vertical: 'middle', horizontal: 'right' };
-  totDetailRow.getCell(11).value = '';
-  for (let c = 1; c <= 11; c++) {
+  totDetailRow.getCell(10).value = '';
+  for (let c = 1; c <= 10; c++) {
     totDetailRow.getCell(c).font = { name: FONT_NAME, size: 10, bold: true, color: { argb: BLACK } };
   }
-  styleRow(totDetailRow, 1, 11, { border: TOTAL_BORDER, fill: TOTAL_FILL });
+  styleRow(totDetailRow, 1, 10, { border: TOTAL_BORDER, fill: TOTAL_FILL });
   totDetailRow.height = 21;
 
   if (pb1Rows.length > 0) {
     wsDetail.autoFilter = {
       from: { row: 6, column: 1 },
-      to: { row: lastTxRow, column: 11 }
+      to: { row: lastTxRow, column: 10 }
     };
   }
 

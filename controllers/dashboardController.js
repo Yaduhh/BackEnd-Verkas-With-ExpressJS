@@ -473,9 +473,11 @@ const getBulananAll = async (req, res, next) => {
 
     const isUmum = req.query.is_umum === 'all' ? undefined : (req.query.is_umum === 'false' ? false : true);
     const hasPb1 = req.query.has_pb1 === 'true';
+    const skipSummary = req.query.skip_summary === 'true';
+    const skipTrend = req.query.skip_trend === 'true' || skipSummary;
     const yearRange = getYearRange(parseInt(year));
 
-    const [transactions, summary, prevSummary] = await Promise.all([
+    const [transactions, summaryResult, prevSummary] = await Promise.all([
       Transaction.findAll({
         branchId: branchId,
         startDate: yearRange.start,
@@ -485,17 +487,22 @@ const getBulananAll = async (req, res, next) => {
         isUmum: isUmum,
         hasPb1: hasPb1
       }),
-      Transaction.getSummary({
-        branchId: branchId,
-        startDate: yearRange.start,
-        endDate: yearRange.end,
-        isUmum: isUmum,
-        hasPb1: hasPb1
-      }),
-      fetchPrevPeriodSummary(branchId, 'BulananAll', { year }, isUmum, hasPb1)
+      skipSummary
+        ? Promise.resolve({})
+        : Transaction.getSummary({
+            branchId: branchId,
+            startDate: yearRange.start,
+            endDate: yearRange.end,
+            isUmum: isUmum,
+            hasPb1: hasPb1
+          }),
+      skipTrend
+        ? Promise.resolve(null)
+        : fetchPrevPeriodSummary(branchId, 'BulananAll', { year }, isUmum, hasPb1)
     ]);
 
-    summary.trend = buildTrendFromSummaries(summary, prevSummary) || null;
+    const summary = summaryResult || {};
+    summary.trend = skipTrend ? null : (buildTrendFromSummaries(summary, prevSummary) || null);
 
     const transactionsByMonth = {};
     transactions.forEach(t => {
@@ -569,8 +576,10 @@ const getBulanan = async (req, res, next) => {
 
     const isUmum = req.query.is_umum === 'all' ? undefined : (req.query.is_umum === 'false' ? false : true);
     const hasPb1 = req.query.has_pb1 === 'true';
+    const skipSummary = req.query.skip_summary === 'true';
+    const skipTrend = req.query.skip_trend === 'true' || skipSummary;
     const monthRange = getMonthRange(parseInt(year), parseInt(month));
-    const [transactions, summary, prevSummary] = await Promise.all([
+    const [transactions, summaryResult, prevSummary] = await Promise.all([
       Transaction.findAll({
         branchId: branchId,
         startDate: monthRange.start,
@@ -580,17 +589,22 @@ const getBulanan = async (req, res, next) => {
         isUmum: isUmum,
         hasPb1: hasPb1
       }),
-      Transaction.getSummary({
-        branchId: branchId,
-        startDate: monthRange.start,
-        endDate: monthRange.end,
-        isUmum: isUmum,
-        hasPb1: hasPb1
-      }),
-      fetchPrevPeriodSummary(branchId, 'Bulanan', { year, month }, isUmum, hasPb1)
+      skipSummary
+        ? Promise.resolve({})
+        : Transaction.getSummary({
+            branchId: branchId,
+            startDate: monthRange.start,
+            endDate: monthRange.end,
+            isUmum: isUmum,
+            hasPb1: hasPb1
+          }),
+      skipTrend
+        ? Promise.resolve(null)
+        : fetchPrevPeriodSummary(branchId, 'Bulanan', { year, month }, isUmum, hasPb1)
     ]);
 
-    summary.trend = buildTrendFromSummaries(summary, prevSummary) || null;
+    const summary = summaryResult || {};
+    summary.trend = skipTrend ? null : (buildTrendFromSummaries(summary, prevSummary) || null);
 
     const transactionsByDate = {};
     transactions.forEach(t => {
@@ -1512,6 +1526,40 @@ const getLedger = async (req, res, next) => {
   }
 };
 
+// GET /api/dashboard/pb1/summary?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD
+const getPb1Summary = async (req, res, next) => {
+  try {
+    const branchId = req.branchId;
+    if (!branchId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Branch ID is required. Please provide X-Branch-Id header.'
+      });
+    }
+
+    const startDate = typeof req.query.start_date === 'string' && req.query.start_date.trim()
+      ? req.query.start_date.trim()
+      : '2000-01-01';
+    const endDate = typeof req.query.end_date === 'string' && req.query.end_date.trim()
+      ? req.query.end_date.trim()
+      : '2099-12-31';
+
+    const data = await Transaction.getPb1Summary({
+      branchId,
+      startDate,
+      endDate
+    });
+
+    res.json({
+      success: true,
+      message: 'Ringkasan PB1 berhasil dimuat',
+      data
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // GET /api/dashboard/pb1/export-excel?year=2026&month=12&search=...
 const exportPb1Excel = async (req, res, next) => {
   try {
@@ -1535,7 +1583,6 @@ const exportPb1Excel = async (req, res, next) => {
 
     const startParts = String(range.start).split('-').map(Number);
     const prevDateObj = new Date(startParts[0], startParts[1] - 1, startParts[2] - 1);
-    const prevEndDate = `${prevDateObj.getFullYear()}-${String(prevDateObj.getMonth() + 1).padStart(2, '0')}-${String(prevDateObj.getDate()).padStart(2, '0')}`;
     const prevEndDateLabel = `${String(prevDateObj.getDate()).padStart(2, '0')}/${String(prevDateObj.getMonth() + 1).padStart(2, '0')}/${prevDateObj.getFullYear()}`;
 
     const Branch = require('../models/Branch');
@@ -1543,15 +1590,9 @@ const exportPb1Excel = async (req, res, next) => {
     const SavingsAllocation = require('../models/SavingsAllocation');
     const { buildPb1Workbook } = require('../utils/export/pb1ExcelHelper');
 
-    const [branch, cumulativeSummary, beforeSummary, periodSummary, rawTransactions, categories] = await Promise.all([
+    const [branch, pb1Summary, rawTransactions, categories] = await Promise.all([
       Branch.findById(branchId),
-      Transaction.getSummary({ branchId }),
-      Transaction.getSummary({
-        branchId,
-        startDate: '2000-01-01',
-        endDate: prevEndDate
-      }),
-      Transaction.getSummary({
+      Transaction.getPb1Summary({
         branchId,
         startDate: range.start,
         endDate: range.end
@@ -1568,6 +1609,10 @@ const exportPb1Excel = async (req, res, next) => {
       }),
       Category.findAll({ branchId })
     ]);
+
+    const cumulativeSummary = pb1Summary.cumulative;
+    const beforeSummary = pb1Summary.before;
+    const periodSummary = pb1Summary.period;
 
     let allocations = [];
     const pajakCat = (categories || []).find(c => {
@@ -1627,5 +1672,6 @@ module.exports = {
   getGlobalBalanceSummary,
   getLedger,
   updateLedgerExcludedCategories,
+  getPb1Summary,
   exportPb1Excel
 };
