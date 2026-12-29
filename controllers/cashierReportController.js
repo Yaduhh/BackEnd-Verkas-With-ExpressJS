@@ -1585,7 +1585,7 @@ const cashierReportController = {
     }
   },
 
-  // GET /api/cashier-reports/export-excel?date=YYYY-MM-DD&scope=daily|monthly&branch_id=...
+  // GET /api/cashier-reports/export-excel?date=YYYY-MM-DD&scope=daily|monthly|range&start_date=YYYY-MM-DD&end_date=YYYY-MM-DD&branch_id=...
   exportExcel: async (req, res, next) => {
     try {
       const branchId = resolveBranchId(req);
@@ -1598,20 +1598,71 @@ const cashierReportController = {
         return res.status(403).json({ success: false, message: 'Anda tidak memiliki akses ke cabang ini.' });
       }
 
+      const rawScope = String(req.query.scope || 'daily').toLowerCase();
+      const scope = rawScope === 'monthly' ? 'monthly' : rawScope === 'range' ? 'range' : 'daily';
+
       const dateParam = String(req.query.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+      if (scope !== 'range' && !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
         return res.status(400).json({ success: false, message: 'Format tanggal tidak valid (YYYY-MM-DD).' });
       }
 
-      const scope = String(req.query.scope || 'daily').toLowerCase() === 'monthly' ? 'monthly' : 'daily';
       const branch = await Branch.findById(branchId);
       const branchName = branch?.name || `Cabang ${branchId}`;
       const safeSlug = String(branchName).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'outlet';
 
+      const fetchReportsInBatches = async (dates, batchSize = 5) => {
+        const results = [];
+        for (let i = 0; i < dates.length; i += batchSize) {
+          const slice = dates.slice(i, i + batchSize);
+          const chunk = await Promise.all(
+            slice.map((d) => CashierReport.getDailyReport(branchId, d, { includeBosgil: true }))
+          );
+          results.push(...chunk);
+        }
+        return results;
+      };
+
       let dailyReports = [];
       let label = dateParam;
 
-      if (scope === 'monthly') {
+      if (scope === 'range') {
+        const startDate = String(req.query.start_date || '').slice(0, 10);
+        const endDate = String(req.query.end_date || '').slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+          return res.status(400).json({ success: false, message: 'Format rentang tanggal tidak valid (YYYY-MM-DD).' });
+        }
+        if (startDate > endDate) {
+          return res.status(400).json({ success: false, message: 'Tanggal awal tidak boleh lebih besar dari tanggal akhir.' });
+        }
+        const diffDays = Math.floor((new Date(endDate).getTime() - new Date(startDate).getTime()) / 86400000) + 1;
+        if (diffDays > 93) {
+          return res.status(400).json({ success: false, message: 'Rentang tanggal maksimal 93 hari per export.' });
+        }
+
+        const rangeRows = await query(
+          `SELECT report_date
+           FROM cashier_daily_reports
+           WHERE branch_id = ?
+             AND report_date >= ?
+             AND report_date <= ?
+           ORDER BY report_date ASC`,
+          [branchId, startDate, endDate]
+        );
+        const dates = Array.from(
+          new Set(
+            (rangeRows || [])
+              .map((r) => (r.report_date ? String(r.report_date).slice(0, 10) : ''))
+              .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+          )
+        ).sort((a, b) => a.localeCompare(b));
+
+        if (dates.length === 0) {
+          return res.status(404).json({ success: false, message: 'Tidak ada laporan kasir pada rentang tanggal tersebut.' });
+        }
+
+        label = startDate === endDate ? startDate : `${startDate}_sd_${endDate}`;
+        dailyReports = await fetchReportsInBatches(dates);
+      } else if (scope === 'monthly') {
         const [yStr, mStr] = dateParam.split('-');
         const year = parseInt(yStr, 10);
         const month = parseInt(mStr, 10);
@@ -1629,9 +1680,7 @@ const cashierReportController = {
           dates.push(dateParam);
         }
 
-        dailyReports = await Promise.all(
-          dates.map((d) => CashierReport.getDailyReport(branchId, d, { includeBosgil: true }))
-        );
+        dailyReports = await fetchReportsInBatches(dates);
       } else {
         const single = await CashierReport.getDailyReport(branchId, dateParam, { includeBosgil: true });
         dailyReports = [single];

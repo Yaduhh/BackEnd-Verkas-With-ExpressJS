@@ -661,12 +661,13 @@ function appendDailyBlock(ws, dailyData, branchName) {
   const adminOrders = Array.isArray(dailyData.admin_orders) ? dailyData.admin_orders : [];
 
   if (branchConfig.show_pesan_bosgil !== false || dpOrders.length > 0 || adminOrders.length > 0) {
-    addMergedTitleBar(ws, 'LAPORAN DP/DEPOSIT PENJUALAN OUTLET', 13);
+    addMergedTitleBar(ws, 'LAPORAN DP/DEPOSIT PENJUALAN OUTLET', 14);
     addTableHeaderRow(
       ws,
       [
         'NO',
         'NAMA KONSUMEN',
+        'NAMA REKENING',
         'RENCANA TGL PENGAMBILAN',
         'TOTAL HARGA PRODUK',
         'TANGGAL TF DEPOSIT / DP',
@@ -683,20 +684,23 @@ function appendDailyBlock(ws, dailyData, branchName) {
     );
 
     if (dpOrders.length === 0) {
-      const rEmpty = ws.addRow([1, '-', '-', 0, '-', 0, '-', 0, 0, 0, '-', '-', '-']);
-      rEmpty.getCell(10).value = { formula: `D${rEmpty.number}+I${rEmpty.number}`, result: 0 };
-      styleRowCells(rEmpty, 13, {
-        centerCols: [1, 3, 5, 7, 11, 12],
-        rpCols: [4, 6, 8, 9, 10]
+      const rEmpty = ws.addRow([1, '-', '-', '-', 0, '-', 0, '-', 0, 0, 0, '-', '-', '-']);
+      rEmpty.getCell(11).value = { formula: `E${rEmpty.number}+J${rEmpty.number}`, result: 0 };
+      styleRowCells(rEmpty, 14, {
+        centerCols: [1, 4, 6, 8, 12, 13],
+        rpCols: [5, 7, 9, 10, 11],
+        wrapCols: [3, 14]
       });
     } else {
       dpOrders.forEach((o, idx) => {
         const prodAmt = toNum(o.product_total_amount);
         const ongkirAmt = toNum(o.ongkir_amount);
         const dpTotal = toNum(o.total_amount) || round2(prodAmt + ongkirAmt);
+        const accountHolder = String(o.account_holder_name || o.extra_data?.account_holder_name || '').trim() || '-';
         const rDp = ws.addRow([
           idx + 1,
           o.customer_name || '-',
+          accountHolder,
           fmtDate(o.planned_pickup_date),
           prodAmt,
           fmtDate(o.dp_transfer_date),
@@ -709,25 +713,26 @@ function appendDailyBlock(ws, dailyData, branchName) {
           fmtDate(o.pickup_date),
           o.notes || '-'
         ]);
-        rDp.getCell(10).value = {
-          formula: `D${rDp.number}+I${rDp.number}`,
+        rDp.getCell(11).value = {
+          formula: `E${rDp.number}+J${rDp.number}`,
           result: dpTotal
         };
-        styleRowCells(rDp, 13, {
-          centerCols: [1, 3, 5, 7, 11, 12],
-          rpCols: [4, 6, 8, 9, 10],
-          wrapCols: [13]
+        styleRowCells(rDp, 14, {
+          centerCols: [1, 4, 6, 8, 12, 13],
+          rpCols: [5, 7, 9, 10, 11],
+          wrapCols: [3, 14]
         });
       });
     }
     ws.addRow([]);
 
-    addMergedTitleBar(ws, 'LAPORAN ADMIN PESANAN PENJUALAN HARI INI', 14);
+    addMergedTitleBar(ws, 'LAPORAN ADMIN PESANAN PENJUALAN HARI INI', 15);
     addTableHeaderRow(
       ws,
       [
         'NO',
         'NAMA KONSUMEN',
+        'NAMA REKENING',
         'PEMBAYARAN TF BCA',
         'PEMBAYARAN TF MANDIRI',
         'DP',
@@ -754,14 +759,15 @@ function appendDailyBlock(ws, dailyData, branchName) {
     const admRowNumbers = [];
 
     if (adminOrders.length === 0) {
-      const rEmpty = ws.addRow([1, '-', 0, 0, 0, '-', '-', 0, '-', '-', 0, 0, 0, '-']);
-      rEmpty.getCell(13).value = {
-        formula: `C${rEmpty.number}+D${rEmpty.number}+K${rEmpty.number}+L${rEmpty.number}`,
+      const rEmpty = ws.addRow([1, '-', '-', 0, 0, 0, '-', '-', 0, '-', '-', 0, 0, 0, '-']);
+      rEmpty.getCell(14).value = {
+        formula: `D${rEmpty.number}+E${rEmpty.number}+L${rEmpty.number}+M${rEmpty.number}`,
         result: 0
       };
-      styleRowCells(rEmpty, 14, {
-        centerCols: [1, 6, 7, 9, 10],
-        rpCols: [3, 4, 5, 8, 11, 12, 13]
+      styleRowCells(rEmpty, 15, {
+        centerCols: [1, 7, 8, 10, 11],
+        rpCols: [4, 5, 6, 9, 12, 13, 14],
+        wrapCols: [3, 15]
       });
       admRowNumbers.push(rEmpty.number);
     } else {
@@ -773,6 +779,7 @@ function appendDailyBlock(ws, dailyData, branchName) {
         const oBca = toNum(o.ongkir_bca_amount);
         const oMandiri = toNum(o.ongkir_mandiri_amount);
         const tot = toNum(o.total_amount) || round2(bca + mandiri + oBca + oMandiri);
+        const accountHolder = String(o.account_holder_name || o.extra_data?.account_holder_name || '').trim() || '-';
 
         sumBca += bca;
         sumMandiri += mandiri;
@@ -785,6 +792,7 @@ function appendDailyBlock(ws, dailyData, branchName) {
         const rAdm = ws.addRow([
           idx + 1,
           o.customer_name || '-',
+          accountHolder,
           bca,
           mandiri,
           dp,
@@ -798,14 +806,14 @@ function appendDailyBlock(ws, dailyData, branchName) {
           tot,
           o.notes || '-'
         ]);
-        rAdm.getCell(13).value = {
-          formula: `C${rAdm.number}+D${rAdm.number}+K${rAdm.number}+L${rAdm.number}`,
+        rAdm.getCell(14).value = {
+          formula: `D${rAdm.number}+E${rAdm.number}+L${rAdm.number}+M${rAdm.number}`,
           result: tot
         };
-        styleRowCells(rAdm, 14, {
-          centerCols: [1, 6, 7, 9, 10],
-          rpCols: [3, 4, 5, 8, 11, 12, 13],
-          wrapCols: [14]
+        styleRowCells(rAdm, 15, {
+          centerCols: [1, 7, 8, 10, 11],
+          rpCols: [4, 5, 6, 9, 12, 13, 14],
+          wrapCols: [3, 15]
         });
         admRowNumbers.push(rAdm.number);
       });
@@ -816,25 +824,26 @@ function appendDailyBlock(ws, dailyData, branchName) {
     const rAdmTotal = ws.addRow([
       'TOTAL',
       '',
-      { formula: `SUM(C${firstAdm}:C${lastAdm})`, result: sumBca },
-      { formula: `SUM(D${firstAdm}:D${lastAdm})`, result: sumMandiri },
-      { formula: `SUM(E${firstAdm}:E${lastAdm})`, result: sumDp },
+      '',
+      { formula: `SUM(D${firstAdm}:D${lastAdm})`, result: sumBca },
+      { formula: `SUM(E${firstAdm}:E${lastAdm})`, result: sumMandiri },
+      { formula: `SUM(F${firstAdm}:F${lastAdm})`, result: sumDp },
       '-',
       '-',
-      { formula: `SUM(H${firstAdm}:H${lastAdm})`, result: sumSisa },
+      { formula: `SUM(I${firstAdm}:I${lastAdm})`, result: sumSisa },
       '-',
       '-',
-      { formula: `SUM(K${firstAdm}:K${lastAdm})`, result: sumOngkirBca },
-      { formula: `SUM(L${firstAdm}:L${lastAdm})`, result: sumOngkirMandiri },
-      { formula: `SUM(M${firstAdm}:M${lastAdm})`, result: sumTotal },
+      { formula: `SUM(L${firstAdm}:L${lastAdm})`, result: sumOngkirBca },
+      { formula: `SUM(M${firstAdm}:M${lastAdm})`, result: sumOngkirMandiri },
+      { formula: `SUM(N${firstAdm}:N${lastAdm})`, result: sumTotal },
       '-'
     ]);
-    ws.mergeCells(rAdmTotal.number, 1, rAdmTotal.number, 2);
-    styleRowCells(rAdmTotal, 14, {
+    ws.mergeCells(rAdmTotal.number, 1, rAdmTotal.number, 3);
+    styleRowCells(rAdmTotal, 15, {
       fill: TOTAL_GRAY_FILL,
       bold: true,
-      centerCols: [1, 6, 7, 9, 10, 14],
-      rpCols: [3, 4, 5, 8, 11, 12, 13]
+      centerCols: [1, 7, 8, 10, 11, 15],
+      rpCols: [4, 5, 6, 9, 12, 13, 14]
     });
   }
 }
@@ -845,7 +854,7 @@ async function buildCashierReportExcelBuffer({ dailyReports = [], branchName = '
   workbook.created = new Date();
   workbook.calcProperties.fullCalcOnLoad = true;
 
-  const defaultWidths = [6, 30, 22, 22, 18, 16, 22, 18, 18, 22, 16, 16, 18, 28];
+  const defaultWidths = [6, 30, 22, 22, 22, 18, 18, 22, 18, 18, 22, 16, 16, 18, 28];
   const usedSheetNames = new Set();
 
   const resolveSheetName = (dailyData, index) => {

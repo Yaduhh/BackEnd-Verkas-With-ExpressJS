@@ -9,7 +9,8 @@ const {
   getGroupDashboard,
   getGlobalBalanceSummary,
   getLedger,
-  updateLedgerExcludedCategories
+  updateLedgerExcludedCategories,
+  exportPb1Excel
 } = require('../controllers/dashboardController');
 const { authenticate } = require('../middleware/auth');
 const { getCurrentBranch } = require('../middleware/branchContext');
@@ -38,6 +39,7 @@ router.get('/mingguan', validateDashboardMingguan, getMingguan);
 router.get('/bulanan', validateDashboardBulanan, getBulanan);
 router.get('/bulanan-all', validateDashboardTahunan, getBulananAll); // Uses tahunan validator (year only)
 router.get('/tahunan', validateDashboardTahunan, getTahunan);
+router.get('/pb1/export-excel', exportPb1Excel);
 
 module.exports = router;
 

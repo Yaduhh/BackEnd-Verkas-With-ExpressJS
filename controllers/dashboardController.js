@@ -1512,6 +1512,111 @@ const getLedger = async (req, res, next) => {
   }
 };
 
+// GET /api/dashboard/pb1/export-excel?year=2026&month=12&search=...
+const exportPb1Excel = async (req, res, next) => {
+  try {
+    const branchId = req.branchId;
+    if (!branchId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Branch ID is required. Please provide X-Branch-Id header.'
+      });
+    }
+
+    const parsedYear = parseInt(req.query.year, 10) || new Date().getFullYear();
+    const rawMonth = req.query.month !== undefined && req.query.month !== '' ? parseInt(req.query.month, 10) : null;
+    const isSingleMonth = rawMonth !== null && !isNaN(rawMonth) && rawMonth >= 1 && rawMonth <= 12;
+    const month = isSingleMonth ? rawMonth : null;
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+
+    const range = isSingleMonth
+      ? getMonthRange(parsedYear, month)
+      : getYearRange(parsedYear);
+
+    const startParts = String(range.start).split('-').map(Number);
+    const prevDateObj = new Date(startParts[0], startParts[1] - 1, startParts[2] - 1);
+    const prevEndDate = `${prevDateObj.getFullYear()}-${String(prevDateObj.getMonth() + 1).padStart(2, '0')}-${String(prevDateObj.getDate()).padStart(2, '0')}`;
+    const prevEndDateLabel = `${String(prevDateObj.getDate()).padStart(2, '0')}/${String(prevDateObj.getMonth() + 1).padStart(2, '0')}/${prevDateObj.getFullYear()}`;
+
+    const Branch = require('../models/Branch');
+    const Category = require('../models/Category');
+    const SavingsAllocation = require('../models/SavingsAllocation');
+    const { buildPb1Workbook } = require('../utils/export/pb1ExcelHelper');
+
+    const [branch, cumulativeSummary, beforeSummary, periodSummary, rawTransactions, categories] = await Promise.all([
+      Branch.findById(branchId),
+      Transaction.getSummary({ branchId }),
+      Transaction.getSummary({
+        branchId,
+        startDate: '2000-01-01',
+        endDate: prevEndDate
+      }),
+      Transaction.getSummary({
+        branchId,
+        startDate: range.start,
+        endDate: range.end
+      }),
+      Transaction.findAll({
+        branchId,
+        startDate: range.start,
+        endDate: range.end,
+        limit: 50000,
+        page: 1,
+        isUmum: undefined,
+        hasPb1: true,
+        sort: 'terlama'
+      }),
+      Category.findAll({ branchId })
+    ]);
+
+    let allocations = [];
+    const pajakCat = (categories || []).find(c => {
+      const n = String(c.name || '').toLowerCase();
+      return n === 'pajak' || n === 'pajak pb1';
+    });
+    if (pajakCat) {
+      allocations = await SavingsAllocation.findAllByCategoryId(pajakCat.id, branchId);
+    }
+
+    const transactions = search
+      ? rawTransactions.filter(t => {
+          const q = search.toLowerCase();
+          return (
+            String(t.note || '').toLowerCase().includes(q) ||
+            String(t.category_name || '').toLowerCase().includes(q)
+          );
+        })
+      : rawTransactions;
+
+    const branchName = branch?.name || `Cabang ${branchId}`;
+    const branchSlug = String(branch?.code || branchName).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const periodSlug = isSingleMonth ? `${parsedYear}_${String(month).padStart(2, '0')}` : `${parsedYear}`;
+    const filename = `Buku_Kas_PB1_${branchSlug}_${periodSlug}.xlsx`;
+
+    const workbook = buildPb1Workbook({
+      branchName,
+      year: parsedYear,
+      month,
+      search,
+      printedBy: req.user?.name || req.user?.email || '-',
+      cumulativeSummary,
+      openingBalance: Number(beforeSummary?.saldo_pb1 || 0),
+      prevEndDateLabel,
+      periodSummary,
+      allocations,
+      transactions
+    });
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+
+    await workbook.xlsx.write(res);
+    res.end();
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   getHarian,
   getMingguan,
@@ -1521,5 +1626,6 @@ module.exports = {
   getGroupDashboard,
   getGlobalBalanceSummary,
   getLedger,
-  updateLedgerExcludedCategories
+  updateLedgerExcludedCategories,
+  exportPb1Excel
 };
