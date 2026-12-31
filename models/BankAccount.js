@@ -223,7 +223,7 @@ const BALANCE_SQL = `
             (SELECT SUM(
                CASE 
                  WHEN (t.is_debt_payment = 1 OR t.is_debt_payment = true) THEN COALESCE(t.paid_amount, 0)
-                 ELSE t.amount 
+                 ELSE t.amount + COALESCE((SELECT SUM(tr_s.amount) FROM transaction_refunds tr_s WHERE tr_s.transaction_id = t.id), 0)
                END
              )
              FROM transactions t
@@ -236,7 +236,32 @@ const BALANCE_SQL = `
           )
           +
           COALESCE(
-            (SELECT SUM(CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE COALESCE(tid.amount_app, 0) END)
+            (SELECT SUM(tr.amount)
+             FROM transaction_refunds tr
+             JOIN transactions t ON tr.transaction_id = t.id
+             WHERE t.bank_account_id = ba.id
+               AND t.type = 'expense'
+               AND t.status_deleted = false
+               AND (t.is_draft = false OR t.is_draft IS NULL)
+               AND (ba.initial_balance_date IS NULL OR DATE(tr.refund_date) >= ba.initial_balance_date)),
+            0
+          )
+          -
+          COALESCE(
+            (SELECT SUM(tr.amount)
+             FROM transaction_refunds tr
+             JOIN transactions t ON tr.transaction_id = t.id
+             WHERE t.bank_account_id = ba.id
+               AND t.type = 'income'
+               AND COALESCE(t.is_debt_payment, 0) = 0
+               AND t.status_deleted = false
+               AND (t.is_draft = false OR t.is_draft IS NULL)
+               AND (ba.initial_balance_date IS NULL OR DATE(tr.refund_date) >= ba.initial_balance_date)),
+            0
+          )
+          +
+          COALESCE(
+            (SELECT SUM(COALESCE(tid.amount_cashier, 0))
              FROM transaction_income_details tid
              JOIN transactions t ON tid.transaction_id = t.id
              LEFT JOIN payment_methods pm_tid ON tid.payment_method_id = pm_tid.id
@@ -315,7 +340,9 @@ const BALANCE_SQL = `
           )
           -
           COALESCE(
-            (SELECT SUM(t.amount)
+            (SELECT SUM(
+               t.amount + COALESCE((SELECT SUM(tr_s.amount) FROM transaction_refunds tr_s WHERE tr_s.transaction_id = t.id), 0)
+             )
              FROM transactions t
              WHERE t.bank_account_id = ba.id
                AND t.type = 'expense'
@@ -873,6 +900,7 @@ class BankAccount {
     };
 
     const txDateFilter = buildDateFilter('DATE(t.transaction_date)');
+    const txRefundDateFilter = buildDateFilter('DATE(tr.refund_date)');
     const dpDateFilter = buildDateFilter(DP_DEPOSIT_DP_DATE_SQL);
     const dpSettlementDateFilter = buildDateFilter(DP_DEPOSIT_SETTLEMENT_DATE_SQL);
     const refundDateFilter = buildDateFilter(CASHIER_REFUND_DATE_SQL);
@@ -880,13 +908,13 @@ class BankAccount {
     const pctDateFilter = buildDateFilter('DATE(pct.transaction_date)');
     const ftDateFilter = buildDateFilter('DATE(ft.transfer_date)');
 
-    // 1. Direct Income Summary
+    // 1. Direct Income Summary (original gross amount before refunds; refunds appear on refund_date)
     const directIncomeSql = `
       SELECT 
         COALESCE(SUM(
           CASE 
             WHEN (t.is_debt_payment = 1 OR t.is_debt_payment = true) THEN COALESCE(t.paid_amount, 0)
-            ELSE t.amount 
+            ELSE t.amount + COALESCE((SELECT SUM(tr_s.amount) FROM transaction_refunds tr_s WHERE tr_s.transaction_id = t.id), 0)
           END
         ), 0) as total,
         COUNT(t.id) as count
@@ -900,10 +928,42 @@ class BankAccount {
     `;
     const directIncomeParams = [id, ...txDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
+    // 1b. Transaction Refunds (expense refund -> inflow on refund_date; income refund -> outflow on refund_date)
+    const txRefundsInSql = `
+      SELECT
+        COALESCE(SUM(tr.amount), 0) as total,
+        COUNT(tr.id) as count
+      FROM transaction_refunds tr
+      JOIN transactions t ON tr.transaction_id = t.id
+      WHERE t.bank_account_id = ?
+        AND t.type = 'expense'
+        AND t.status_deleted = false
+        AND (t.is_draft = false OR t.is_draft IS NULL)
+        ${txRefundDateFilter.sql}
+        ${validFilterBranchId ? 'AND t.branch_id = ?' : ''}
+    `;
+    const txRefundsInParams = [id, ...txRefundDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
+
+    const txRefundsOutSql = `
+      SELECT
+        COALESCE(SUM(tr.amount), 0) as total,
+        COUNT(tr.id) as count
+      FROM transaction_refunds tr
+      JOIN transactions t ON tr.transaction_id = t.id
+      WHERE t.bank_account_id = ?
+        AND t.type = 'income'
+        AND COALESCE(t.is_debt_payment, 0) = 0
+        AND t.status_deleted = false
+        AND (t.is_draft = false OR t.is_draft IS NULL)
+        ${txRefundDateFilter.sql}
+        ${validFilterBranchId ? 'AND t.branch_id = ?' : ''}
+    `;
+    const txRefundsOutParams = [id, ...txRefundDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
+
     // 2. Income Details Summary (Omzet kasir / apps — excludes DP channels)
     const incomeDetailsSql = `
       SELECT 
-        COALESCE(SUM(CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE COALESCE(tid.amount_app, 0) END), 0) as total,
+        COALESCE(SUM(COALESCE(tid.amount_cashier, 0)), 0) as total,
         COUNT(tid.id) as count
       FROM transaction_income_details tid
       JOIN transactions t ON tid.transaction_id = t.id
@@ -911,6 +971,7 @@ class BankAccount {
       WHERE tid.bank_account_id = ?
         AND t.status_deleted = false
         AND (t.is_draft = false OR t.is_draft IS NULL)
+        AND COALESCE(tid.amount_cashier, 0) > 0
         AND ${DP_METHOD_EXCLUDE_SQL}
         ${txDateFilter.sql}
         ${validFilterBranchId ? 'AND t.branch_id = ?' : ''}
@@ -981,10 +1042,12 @@ class BankAccount {
     `;
     const adminOngkirParams = [id, id, id, id, id, id, ...cdrDateFilter.params, ...(validFilterBranchId ? [validFilterBranchId] : [])];
 
-    // 3. Operational & Petty Cash Expenses Summary
+    // 3. Operational & Petty Cash Expenses Summary (original amount before refunds; refunds appear on refund_date)
     const expensesSql = `
       SELECT 
-        COALESCE(SUM(t.amount), 0) as total,
+        COALESCE(SUM(
+          t.amount + COALESCE((SELECT SUM(tr_s.amount) FROM transaction_refunds tr_s WHERE tr_s.transaction_id = t.id), 0)
+        ), 0) as total,
         COUNT(t.id) as count
       FROM transactions t
       WHERE t.bank_account_id = ?
@@ -1098,6 +1161,8 @@ class BankAccount {
 
     const [
       [directIncome],
+      [txRefundsIn],
+      [txRefundsOut],
       [incomeDetails],
       [dpDeposits],
       [dpDepositSettlements],
@@ -1111,6 +1176,8 @@ class BankAccount {
       [pettyCashTopupsOut]
     ] = await Promise.all([
       query(directIncomeSql, directIncomeParams),
+      query(txRefundsInSql, txRefundsInParams),
+      query(txRefundsOutSql, txRefundsOutParams),
       query(incomeDetailsSql, incomeDetailsParams),
       query(dpDepositSummarySql, dpDepositParams),
       query(dpDepositSettlementSummarySql, dpDepositSettlementParams),
@@ -1140,15 +1207,18 @@ class BankAccount {
 
     const totalIncome =
       Number(directIncome?.total || 0) +
+      Number(txRefundsIn?.total || 0) +
       Number(incomeDetails?.total || 0) +
       dpDepositsCombinedTotal +
       adminOngkirTotal;
     const totalExpense =
       Number(expenses?.total || 0) +
+      Number(txRefundsOut?.total || 0) +
       Number(pettyCashExpenses?.total || 0) +
       Number(cashierRefunds?.total || 0);
     const totalExpenseCount =
       Number(expenses?.count || 0) +
+      Number(txRefundsOut?.count || 0) +
       Number(pettyCashExpenses?.count || 0) +
       Number(cashierRefunds?.count || 0);
     const totalTransferIn = Number(transfersIn?.total || 0) + Number(pettyCashTopupsIn?.total || 0);
@@ -1281,7 +1351,8 @@ class BankAccount {
     startDate = normalizedStartDate;
     endDate = normalizedEndDate;
 
-    // 7. Fetch all 3 mutation streams safely (historical records preserved, flagged if before cut-off)
+    // 7. Fetch all mutation streams safely (historical records preserved, flagged if before cut-off)
+    // Original transaction amount is preserved on transaction_date; refunds appear as separate rows on refund_date.
     let txQuery = `
       SELECT 
         CONCAT('tx_', t.id) as unique_id,
@@ -1290,7 +1361,7 @@ class BankAccount {
         t.type as mutation_type,
         CASE 
           WHEN (t.is_debt_payment = 1 OR t.is_debt_payment = true) THEN COALESCE(t.paid_amount, 0)
-          ELSE t.amount 
+          ELSE t.amount + COALESCE(tref_sum.total_refund, 0)
         END as amount,
         DATE_FORMAT(t.transaction_date, '%Y-%m-%d') as date,
         t.created_at,
@@ -1303,6 +1374,11 @@ class BankAccount {
         t.branch_id,
         br.name as branch_name
       FROM transactions t
+      LEFT JOIN (
+        SELECT transaction_id, SUM(amount) as total_refund
+        FROM transaction_refunds
+        GROUP BY transaction_id
+      ) tref_sum ON t.id = tref_sum.transaction_id
       LEFT JOIN categories c ON t.category_id = c.id
       LEFT JOIN users u ON t.user_id = u.id
       LEFT JOIN branches br ON t.branch_id = br.id
@@ -1324,13 +1400,54 @@ class BankAccount {
       txParams.push(endDate);
     }
 
+    let txRefundQuery = `
+      SELECT
+        CONCAT('txref_', tr.id) as unique_id,
+        t.id as reference_id,
+        'transaction_refund' as source_type,
+        CASE WHEN t.type = 'expense' THEN 'income' ELSE 'expense' END as mutation_type,
+        tr.amount as amount,
+        DATE_FORMAT(tr.refund_date, '%Y-%m-%d') as date,
+        tr.created_at,
+        CONCAT('Refund ', COALESCE(c.name, 'Transaksi')) as category_name,
+        COALESCE(NULLIF(TRIM(tr.note), ''), t.note) as description,
+        COALESCE(u.name, u.email) as user_name,
+        tr.lampiran,
+        NULL as from_account_name,
+        NULL as to_account_name,
+        t.branch_id,
+        br.name as branch_name
+      FROM transaction_refunds tr
+      JOIN transactions t ON tr.transaction_id = t.id
+      LEFT JOIN categories c ON t.category_id = c.id
+      LEFT JOIN users u ON tr.user_id = u.id
+      LEFT JOIN branches br ON t.branch_id = br.id
+      WHERE t.bank_account_id = ?
+        AND t.status_deleted = false
+        AND (t.is_draft = false OR t.is_draft IS NULL)
+        AND (t.type = 'expense' OR COALESCE(t.is_debt_payment, 0) = 0)
+    `;
+    const txRefundParams = [id];
+    if (validFilterBranchId) {
+      txRefundQuery += ' AND t.branch_id = ?';
+      txRefundParams.push(validFilterBranchId);
+    }
+    if (startDate) {
+      txRefundQuery += ' AND DATE(tr.refund_date) >= ?';
+      txRefundParams.push(startDate);
+    }
+    if (endDate) {
+      txRefundQuery += ' AND DATE(tr.refund_date) <= ?';
+      txRefundParams.push(endDate);
+    }
+
     let tidQuery = `
       SELECT 
         CONCAT('tid_', tid.id) as unique_id,
         t.id as reference_id,
         'income_detail' as source_type,
         'income' as mutation_type,
-        CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE COALESCE(tid.amount_app, 0) END as amount,
+        COALESCE(tid.amount_cashier, 0) as amount,
         DATE_FORMAT(t.transaction_date, '%Y-%m-%d') as date,
         t.created_at,
         CONCAT(COALESCE(pm.name, 'Omzet'), ' (', COALESCE(c.name, 'Pemasukan'), ')') as category_name,
@@ -1351,6 +1468,7 @@ class BankAccount {
       WHERE tid.bank_account_id = ?
         AND t.status_deleted = false
         AND (t.is_draft = false OR t.is_draft IS NULL)
+        AND COALESCE(tid.amount_cashier, 0) > 0
         AND ${DP_METHOD_EXCLUDE_SQL}
     `;
     const tidParams = [id];
@@ -1829,9 +1947,9 @@ class BankAccount {
     // Per-branch net contribution breakdown (useful for shared accounts, including savings)
     let branchBreakdown = [];
     if (account.is_shared && Array.isArray(account.shared_branches) && account.shared_branches.length > 1) {
-      const [bIncDir, bIncDet, bDpDep, bDpDepSet, bAdminOngkir, bExp, bPcExp, bCashierRefund, bFtIn, bPcTopupIn, bFtOut, bPcTopupOut, bSavingsAlloc] = await Promise.all([
+      const [bIncDir, bTxRefIn, bTxRefOut, bIncDet, bDpDep, bDpDepSet, bAdminOngkir, bExp, bPcExp, bCashierRefund, bFtIn, bPcTopupIn, bFtOut, bPcTopupOut, bSavingsAlloc] = await Promise.all([
         query(
-          `SELECT t.branch_id, COALESCE(SUM(CASE WHEN (t.is_debt_payment = 1 OR t.is_debt_payment = true) THEN COALESCE(t.paid_amount, 0) ELSE t.amount END), 0) as total
+          `SELECT t.branch_id, COALESCE(SUM(CASE WHEN (t.is_debt_payment = 1 OR t.is_debt_payment = true) THEN COALESCE(t.paid_amount, 0) ELSE t.amount + COALESCE((SELECT SUM(tr_s.amount) FROM transaction_refunds tr_s WHERE tr_s.transaction_id = t.id), 0) END), 0) as total
            FROM transactions t
            WHERE t.bank_account_id = ? AND t.type = 'income' AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL)
            ${cutoffDate ? 'AND DATE(t.transaction_date) >= ?' : ''}
@@ -1839,7 +1957,25 @@ class BankAccount {
           cutoffDate ? [id, cutoffDate] : [id]
         ),
         query(
-          `SELECT t.branch_id, COALESCE(SUM(CASE WHEN tid.amount_cashier > 0 THEN tid.amount_cashier ELSE COALESCE(tid.amount_app, 0) END), 0) as total
+          `SELECT t.branch_id, COALESCE(SUM(tr.amount), 0) as total
+           FROM transaction_refunds tr
+           JOIN transactions t ON tr.transaction_id = t.id
+           WHERE t.bank_account_id = ? AND t.type = 'expense' AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL)
+           ${cutoffDate ? 'AND DATE(tr.refund_date) >= ?' : ''}
+           GROUP BY t.branch_id`,
+          cutoffDate ? [id, cutoffDate] : [id]
+        ),
+        query(
+          `SELECT t.branch_id, COALESCE(SUM(tr.amount), 0) as total
+           FROM transaction_refunds tr
+           JOIN transactions t ON tr.transaction_id = t.id
+           WHERE t.bank_account_id = ? AND t.type = 'income' AND COALESCE(t.is_debt_payment, 0) = 0 AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL)
+           ${cutoffDate ? 'AND DATE(tr.refund_date) >= ?' : ''}
+           GROUP BY t.branch_id`,
+          cutoffDate ? [id, cutoffDate] : [id]
+        ),
+        query(
+          `SELECT t.branch_id, COALESCE(SUM(COALESCE(tid.amount_cashier, 0)), 0) as total
            FROM transaction_income_details tid
            JOIN transactions t ON tid.transaction_id = t.id
            LEFT JOIN payment_methods pm_tid ON tid.payment_method_id = pm_tid.id
@@ -1893,7 +2029,7 @@ class BankAccount {
           cutoffDate ? [id, id, id, cutoffDate] : [id, id, id]
         ),
         query(
-          `SELECT t.branch_id, COALESCE(SUM(t.amount), 0) as total
+          `SELECT t.branch_id, COALESCE(SUM(t.amount + COALESCE((SELECT SUM(tr_s.amount) FROM transaction_refunds tr_s WHERE tr_s.transaction_id = t.id), 0)), 0) as total
            FROM transactions t
            WHERE t.bank_account_id = ? AND t.type = 'expense' AND t.status_deleted = false AND (t.is_draft = false OR t.is_draft IS NULL)
            ${cutoffDate ? 'AND DATE(t.transaction_date) >= ?' : ''}
@@ -1992,6 +2128,8 @@ class BankAccount {
 
       const toMap = (rows) => new Map(rows.map((r) => [Number(r.branch_id), Number(r.total || 0)]));
       const mIncDir = toMap(bIncDir);
+      const mTxRefIn = toMap(bTxRefIn);
+      const mTxRefOut = toMap(bTxRefOut);
       const mIncDet = toMap(bIncDet);
       const mDpDep = toMap(bDpDep);
       const mDpDepSet = toMap(bDpDepSet);
@@ -2015,11 +2153,12 @@ class BankAccount {
         const bId = Number(sb.id);
         const inc =
           (mIncDir.get(bId) || 0) +
+          (mTxRefIn.get(bId) || 0) +
           (mIncDet.get(bId) || 0) +
           (mDpDep.get(bId) || 0) +
           (mDpDepSet.get(bId) || 0) +
           (mAdminOngkir.get(bId) || 0);
-        const exp = (mExp.get(bId) || 0) + (mPcExp.get(bId) || 0) + (mCashierRefund.get(bId) || 0);
+        const exp = (mExp.get(bId) || 0) + (mTxRefOut.get(bId) || 0) + (mPcExp.get(bId) || 0) + (mCashierRefund.get(bId) || 0);
         const trIn = (mFtIn.get(bId) || 0) + (mPcTopupIn.get(bId) || 0);
         const trOut = (mFtOut.get(bId) || 0) + (mPcTopupOut.get(bId) || 0);
         const initPortion = bId === Number(account.branch_id) ? initialBalance : 0;
@@ -2041,6 +2180,7 @@ class BankAccount {
 
     const [
       txResults,
+      txRefundResults,
       tidResults,
       dpDepResults,
       dpDepSetResults,
@@ -2055,6 +2195,7 @@ class BankAccount {
       pctTopupSourceInResults
     ] = await Promise.all([
       query(txQuery, txParams),
+      query(txRefundQuery, txRefundParams),
       query(tidQuery, tidParams),
       query(dpDepositQuery, dpDepositMutParams),
       query(dpDepositSettlementQuery, dpDepositSettlementMutParams),
@@ -2071,6 +2212,7 @@ class BankAccount {
 
     let allMutations = [
       ...txResults,
+      ...txRefundResults,
       ...tidResults,
       ...dpDepResults,
       ...dpDepSetResults,

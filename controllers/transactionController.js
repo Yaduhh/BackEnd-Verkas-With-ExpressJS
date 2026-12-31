@@ -35,8 +35,9 @@ const notifyBosgilRefundSync = (transaction) => {
   }
 };
 
-// Helper: Two-Way Sync — Notify Bosgil Backend when a PO-linked or Kas Berjalan Expense transaction is created/updated/deleted/restored in VerKas
-const notifyBosgilTransactionSync = async (action, txOrId) => {
+// Helper: Two-Way Sync — Notify Bosgil Backend when a PO-linked transaction is updated/deleted/restored,
+// or when a manual Kas Berjalan Expense explicitly opts in (forceSync = true / sync_to_bosgil checkbox).
+const notifyBosgilTransactionSync = async (action, txOrId, { forceSync = false } = {}) => {
   try {
     const txId = typeof txOrId === 'object' ? txOrId?.id : txOrId;
     const freshTx = txId ? await Transaction.findById(txId, true) : null;
@@ -50,9 +51,10 @@ const notifyBosgilTransactionSync = async (action, txOrId) => {
     const isKasBerjalanExpense =
       (tx.type === 'expense' || tx.type === 'pengeluaran') &&
       Boolean(tx.is_umum) &&
-      !Boolean(tx.is_pb1_payment);
+      !Boolean(tx.is_pb1_payment) &&
+      !Boolean(tx.is_draft);
 
-    if (!isLinkedPo && !isKasBerjalanExpense) return;
+    if (!isLinkedPo && !(forceSync && isKasBerjalanExpense)) return;
 
     const bosgilBaseUrl = (process.env.BOSGIL_API_BASE_URL || 'http://localhost:3001').replace(/\/+$/, '');
     const res = await axios.post(
@@ -379,7 +381,8 @@ const create = async (req, res, next) => {
       });
     }
 
-    const { type, category, amount, pb1, note, date, lampiran, is_debt_payment, paid_amount, remaining_debt, mitra_piutang_id, bank_account_id, is_savings, is_petty_cash, mitra_details, savings_details, petty_cash_details, income_details, sales_channel_details, product_items, is_pb1_payment, is_draft, total_customer, tc, apc } = req.body;
+    const { type, category, amount, pb1, note, date, lampiran, is_debt_payment, paid_amount, remaining_debt, mitra_piutang_id, bank_account_id, is_savings, is_petty_cash, mitra_details, savings_details, petty_cash_details, income_details, sales_channel_details, product_items, is_pb1_payment, is_draft, total_customer, tc, apc, sync_to_bosgil } = req.body;
+    const shouldSyncToBosgil = sync_to_bosgil === true || sync_to_bosgil === 'true' || sync_to_bosgil === 1 || sync_to_bosgil === '1';
 
     const isDraft = is_draft === true || is_draft === 'true' || is_draft === 1;
 
@@ -610,9 +613,9 @@ const create = async (req, res, next) => {
       })) : []
     };
 
-    // Two-Way Sync: Notify Bosgil if this is a Kas Berjalan expense transaction
-    if (!isDraft) {
-      notifyBosgilTransactionSync('create', transaction.id);
+    // Two-Way Sync: Only notify Bosgil if user explicitly opted in (sync_to_bosgil)
+    if (!isDraft && shouldSyncToBosgil) {
+      notifyBosgilTransactionSync('create', transaction.id, { forceSync: true });
     }
 
     res.status(201).json({
@@ -636,7 +639,8 @@ const update = async (req, res, next) => {
     }
 
     const { id } = req.params;
-    const { type, category, amount, pb1, note, date, transaction_date, lampiran, reason, is_umum, is_debt_payment, paid_amount, remaining_debt, mitra_piutang_id, bank_account_id, is_petty_cash, mitra_details, savings_details, petty_cash_details, income_details, sales_channel_details, product_items, is_pb1_payment, is_draft, total_customer, tc, apc } = req.body;
+    const { type, category, amount, pb1, note, date, transaction_date, lampiran, reason, is_umum, is_debt_payment, paid_amount, remaining_debt, mitra_piutang_id, bank_account_id, is_petty_cash, mitra_details, savings_details, petty_cash_details, income_details, sales_channel_details, product_items, is_pb1_payment, is_draft, total_customer, tc, apc, sync_to_bosgil } = req.body;
+    const shouldSyncToBosgil = sync_to_bosgil === true || sync_to_bosgil === 'true' || sync_to_bosgil === 1 || sync_to_bosgil === '1';
 
     // Check if transaction exists and belongs to user
     const existing = await Transaction.findById(id);
@@ -999,8 +1003,8 @@ const update = async (req, res, next) => {
       })) : []
     };
 
-    // Two-Way Sync: Notify Bosgil on transaction update
-    notifyBosgilTransactionSync('update', transaction);
+    // Two-Way Sync: Notify Bosgil if linked to a PO or user explicitly opted in
+    notifyBosgilTransactionSync('update', transaction, { forceSync: shouldSyncToBosgil });
 
     res.json({
       success: true,
