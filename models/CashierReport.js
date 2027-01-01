@@ -3417,7 +3417,8 @@ class CashierReport {
     externalSource = 'pesan_bosgil',
     orders = [],
     deleteExternalRefs = [],
-    user = null
+    user = null,
+    preserveManualPaymentMethods = true
   }) {
     const dateStr = sanitizeDateOnly(reportDate);
     if (!dateStr) {
@@ -3659,11 +3660,32 @@ class CashierReport {
           [reportId, section, externalSource, extRef]
         );
 
-        // Preserve manual Cara Pembayaran chosen by kasir if still in the same bank family
-        if (existingOrder.length > 0) {
+        // Option A + toggle:
+        // - If preserveManualPaymentMethods === false -> always overwrite from external source.
+        // - If preserveManualPaymentMethods === true  -> only keep manual Cara Pembayaran when
+        //   the incoming source has no explicit payment_method_id and uses a generic label
+        //   (e.g. "TF BCA" without "admin"/"online"/"kasir"/"lama") in the same bank family.
+        const isSpecificChannelText = (rawText) => {
+          const lower = String(rawText || '').toLowerCase().replace(/\s+/g, ' ').trim();
+          if (!lower) return false;
+          return (
+            /\b(admin|online|kasir|lama|edc|qris|livin|shopee|grab|cash|tunai)\b/.test(lower) ||
+            lower.includes('go resto')
+          );
+        };
+
+        if (preserveManualPaymentMethods && existingOrder.length > 0) {
           const ex = existingOrder[0];
           const existingDpPmId = ex.dp_payment_method_id ? Number(ex.dp_payment_method_id) : null;
-          if (existingDpPmId && pmById.has(existingDpPmId)) {
+          const hasExplicitIncomingDpPmId = Boolean(
+            raw.dp_payment_method_id && pmById.has(Number(raw.dp_payment_method_id))
+          );
+          if (
+            existingDpPmId &&
+            pmById.has(existingDpPmId) &&
+            !hasExplicitIncomingDpPmId &&
+            !isSpecificChannelText(raw.dp_channel)
+          ) {
             const existingDpPm = pmById.get(existingDpPmId);
             const incomingFamily = detectBankFamily(raw.dp_channel);
             const existingFamily = detectBankFamily(existingDpPm.name);
@@ -3679,7 +3701,15 @@ class CashierReport {
           }
 
           const existingSetPmId = ex.settlement_payment_method_id ? Number(ex.settlement_payment_method_id) : null;
-          if (existingSetPmId && pmById.has(existingSetPmId)) {
+          const hasExplicitIncomingSetPmId = Boolean(
+            raw.settlement_payment_method_id && pmById.has(Number(raw.settlement_payment_method_id))
+          );
+          if (
+            existingSetPmId &&
+            pmById.has(existingSetPmId) &&
+            !hasExplicitIncomingSetPmId &&
+            !isSpecificChannelText(raw.settlement_channel)
+          ) {
             const existingSetPm = pmById.get(existingSetPmId);
             const incomingSetFamily = detectBankFamily(raw.settlement_channel);
             const existingSetFamily = detectBankFamily(existingSetPm.name);
@@ -3750,7 +3780,7 @@ class CashierReport {
 
         let resolvedNotes = raw.notes ? String(raw.notes).trim() : null;
         if (externalSource === 'pesan_bosgil') {
-          if (existingOrder.length > 0) {
+          if (preserveManualPaymentMethods && existingOrder.length > 0) {
             const existingNotes = existingOrder[0].notes ? String(existingOrder[0].notes).trim() : '';
             resolvedNotes = existingNotes && !existingNotes.startsWith('[BosGil #') ? existingNotes : null;
           } else {
@@ -3877,8 +3907,8 @@ class CashierReport {
             user?.id || null,
             user?.name || 'Sync Pesan BosGil',
             user?.role || 'system',
-            `Sinkronisasi otomatis ${externalSource}: ${upsertedCount} data diperbarui/ditambahkan, ${deletedCount} dihapus.`,
-            JSON.stringify([{ field: 'external_sync', label: 'Sync Pesan BosGil', oldValue: null, newValue: { upserted: upsertedCount, deleted: deletedCount } }])
+            `Sinkronisasi otomatis ${externalSource}: ${upsertedCount} data diperbarui/ditambahkan, ${deletedCount} dihapus (${preserveManualPaymentMethods ? 'pertahankan edit manual generik' : 'timpa penuh dari sumber'}).`,
+            JSON.stringify([{ field: 'external_sync', label: 'Sync Pesan BosGil', oldValue: null, newValue: { upserted: upsertedCount, deleted: deletedCount, preserve_manual: preserveManualPaymentMethods } }])
           ]
         );
       }

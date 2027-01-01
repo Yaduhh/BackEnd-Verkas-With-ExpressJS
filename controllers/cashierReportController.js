@@ -417,12 +417,18 @@ const cashierReportController = {
         ])
       );
 
+      const preserveManual =
+        req.body?.preserve_manual !== undefined
+          ? Boolean(req.body.preserve_manual)
+          : true;
+
       const synced = await CashierReport.syncExternalOrders({
         branchId,
         reportDate: dateOnly,
         externalSource: 'pesan_bosgil',
         orders: pulledOrders,
         deleteExternalRefs: mergedDeleteRefs,
+        preserveManualPaymentMethods: preserveManual,
         user: {
           id: req.user?.id || req.userId || null,
           name: req.user?.name ? `${req.user.name} (Sinkron Pesan-BosGiL)` : 'Sinkron Pesan-BosGiL',
