@@ -519,7 +519,22 @@ const getAllocations = async (req, res, next) => {
 const updateAllocations = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { allocations } = req.body;
+    const categoryId = parseInt(id, 10);
+    const { allocations, expected_category_id } = req.body;
+
+    if (!Number.isInteger(categoryId) || categoryId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid category ID'
+      });
+    }
+
+    if (expected_category_id !== undefined && Number(expected_category_id) !== categoryId) {
+      return res.status(409).json({
+        success: false,
+        message: 'Category mismatch while updating allocations'
+      });
+    }
 
     if (!Array.isArray(allocations)) {
       return res.status(400).json({
@@ -528,7 +543,20 @@ const updateAllocations = async (req, res, next) => {
       });
     }
 
-    const category = await Category.findById(id);
+    const sanitizedAllocations = [];
+    for (const entry of allocations) {
+      const bankAccountId = parseInt(entry?.bank_account_id, 10);
+      const amount = Number(entry?.allocated_amount);
+      if (!Number.isInteger(bankAccountId) || bankAccountId <= 0 || !Number.isFinite(amount)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Each allocation must contain valid bank_account_id and numeric allocated_amount'
+        });
+      }
+      sanitizedAllocations.push({ bank_account_id: bankAccountId, allocated_amount: amount });
+    }
+
+    const category = await Category.findById(categoryId);
     if (!category) {
       return res.status(404).json({
         success: false,
@@ -536,7 +564,60 @@ const updateAllocations = async (req, res, next) => {
       });
     }
 
-    await SavingsAllocation.updateAllocations(id, allocations);
+    if (category.branch_id) {
+      const hasAccess = await Branch.userHasAccess(req.userId, category.branch_id, req.user.role);
+      if (!hasAccess) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied for this category branch'
+        });
+      }
+
+      const bankIds = [...new Set(sanitizedAllocations.map(a => a.bank_account_id))];
+      if (bankIds.length > 0) {
+        const placeholders = bankIds.map(() => '?').join(',');
+        const allowedBanks = await query(
+          `SELECT ba.id
+           FROM bank_accounts ba
+           WHERE ba.id IN (${placeholders})
+             AND (
+               ba.branch_id = ?
+               OR EXISTS (
+                 SELECT 1 FROM bank_account_branches bab
+                 WHERE bab.bank_account_id = ba.id AND bab.branch_id = ?
+               )
+             )`,
+          [...bankIds, category.branch_id, category.branch_id]
+        );
+        const allowedSet = new Set(allowedBanks.map(b => Number(b.id)));
+        const invalidBank = bankIds.find(bid => !allowedSet.has(bid));
+        if (invalidBank) {
+          return res.status(400).json({
+            success: false,
+            message: `Rekening ID ${invalidBank} tidak terdaftar pada cabang kategori ini`
+          });
+        }
+      }
+    }
+
+    const beforeRows = await query(
+      'SELECT bank_account_id, allocated_amount FROM savings_account_allocations WHERE category_id = ?',
+      [categoryId]
+    );
+    const beforeTotal = beforeRows.reduce((sum, r) => sum + Number(r.allocated_amount || 0), 0);
+    const afterTotal = sanitizedAllocations.reduce((sum, a) => sum + Number(a.allocated_amount || 0), 0);
+
+    await SavingsAllocation.updateAllocations(categoryId, sanitizedAllocations);
+
+    console.info('[ALLOCATION_UPDATE]', JSON.stringify({
+      userId: req.userId,
+      categoryId,
+      categoryName: category.name,
+      branchId: category.branch_id,
+      beforeTotal,
+      afterTotal,
+      entries: sanitizedAllocations
+    }));
 
     res.json({
       success: true,
